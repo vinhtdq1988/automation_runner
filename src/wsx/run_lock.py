@@ -1,0 +1,48 @@
+"""Khóa hệ điều hành theo lượt, độc lập với giao dịch SQLite."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+import errno
+from hashlib import sha256
+import os
+from pathlib import Path
+import sys
+
+from wsx.config import required_text
+
+if sys.platform == "win32":
+    import msvcrt
+elif sys.platform == "linux":
+    import fcntl
+
+
+class RunBusy(RuntimeError):
+    """Tiến trình khác đang giữ quyền điều phối lượt."""
+
+
+@contextmanager
+def run_lock(state_directory: Path, run_id: str) -> Iterator[None]:
+    """Giữ khóa xuyên suốt đối chiếu và tác động ngoài SQLite.
+
+    Tệp khóa được giữ lại để mọi tiến trình luôn khóa cùng một tệp.
+    """
+    run_id = required_text(run_id, "run_id")
+    if sys.platform not in {"win32", "linux"}:
+        raise OSError(f"Nền tảng chưa hỗ trợ khóa lượt: {sys.platform}")
+    directory = Path(state_directory).resolve() / "locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / f"{sha256(run_id.encode('utf-8')).hexdigest()}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        try:
+            if sys.platform == "win32":
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise RunBusy(run_id) from exc
+            raise
+        yield
+    finally:
+        os.close(fd)
