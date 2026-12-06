@@ -9,18 +9,22 @@ from time import monotonic_ns, sleep
 from uuid import uuid4
 
 from wsx.adapters.base import ResolvedWorkflow, Step
-from wsx.config import TaskConfig, _unique_object, canonical_json
+from wsx.config import TaskConfig, _unique_object, canonical_json, path_covers
 from wsx.diagnostics import compare_failure
 from wsx.gates.execution import Gate, GateInput
 from wsx.handoff import HandoffReason, VerifiedResult, read_handoff, record_stop_evidence, write_handoff
 from wsx.limits import BudgetStop, CostCapability, CostReceipt, UsageLedger
+from wsx.linux_profile import (
+    DestinationConflict, IsolationUnavailable, check_document_destinations, publication_clock_source, publish_documents,
+    verify_pending_publications,
+)
 from wsx.liveness import Progress, verify_stop
 from wsx.recovery import RecoverableGateExecutor, Recovery
 from wsx.reviews import ReviewError, ReviewInbox, match_target, parse_request, verify
-from wsx.run_lock import run_lock, worktree_lock
+from wsx.run_lock import run_control_lock, run_lock, worktree_lock
 from wsx.snapshots import Snapshot, SnapshotError, collect, load, read_scoped
-from wsx.state import Checkpoint, RetryLimit, SessionCapacity, StateConflict, StateStore
-from wsx.supervisor import ApprovedInputs, ApprovedVersion, Operation, StartRequest, Supervisor, SupervisorUnverified
+from wsx.state import Checkpoint, RetryLimit, SessionCapacity, StateConflict, StateStore, StopRequested
+from wsx.supervisor import ApprovedFile, ApprovedInputs, ApprovedVersion, Operation, StartRequest, Supervisor, SupervisorUnverified
 
 
 class AuthorityChanged(StateConflict):
@@ -63,6 +67,7 @@ class Runner:
 
     def resume(self, run_id: str) -> dict:
         with run_lock(self.store.path.parent, run_id):
+            self.store.require_running(run_id)
             return self.run_admitted(run_id)
 
     def run_admitted(self, run_id: str) -> dict:
@@ -74,18 +79,27 @@ class Runner:
                 raise StateConflict("Hồ sơ thực thi không khớp cấu hình đã lưu của lượt")
             if checkpoint.state in ("completed", "rejected"):
                 return status(self.store, run_id)
+            control = self.store.read_run_control(run_id)
+            if control and control["stop_state"] == "paused":
+                return status(self.store, run_id)
             return self._run(run_id, recovering=view["sequence"] != 0 or checkpoint.state != "ready")
 
     def _run(self, run_id: str, *, recovering: bool = False) -> dict:
-        self.ledger = UsageLedger(self.store, run_id, clock=self.clock)
+        clock_source = None
+        if self.task.execution_profile != "fixture" and self.store.read_run_plan(run_id):
+            clock_source = publication_clock_source()
+        self.ledger = UsageLedger(self.store, run_id, clock=self.clock, clock_source=clock_source)
         self.segment = self.ledger.begin_active()
         self.job = None
         self.review_inbox = ReviewInbox(self.store)
         active = False
         try:
+            self.store.require_running(run_id)
             if recovering:
                 self._verify_authority()
                 _, checkpoint = self._state(run_id)
+                if any(event["kind"] == "run_paused" for event in self.store.history(run_id)):
+                    verify_pending_publications(self.store, Path(self.task.worktree), run_id)
                 target = self.review_inbox.resume_target(run_id)
                 pending = self.review_inbox.pending(run_id, target["target_id"]) if target else []
                 if checkpoint.state == "handed_off" and not pending:
@@ -111,6 +125,7 @@ class Runner:
                 view, checkpoint = self._state(run_id)
                 if checkpoint.state in ("completed", "rejected", "handed_off"):
                     break
+                self.store.require_running(run_id)
                 self._deadline()
                 step = next(step for step in self.workflow.steps if step.step_id == checkpoint.step_id)
                 if checkpoint.state == "ready" and step.role == "agent":
@@ -119,6 +134,13 @@ class Runner:
                     self._review(run_id, step)
                 else:
                     raise StateConflict("Checkpoint chưa có hành động điều phối được xác minh")
+        except StopRequested:
+            active = self._pause_at_boundary(run_id, active)
+        except SessionCapacity:
+            # Dispatcher xét lại lượt theo vị trí chờ đã lưu.
+            pass
+        except DestinationConflict as exc:
+            self._destination_handoff(run_id, exc, record_active=active)
         except AuthorityChanged as exc:
             self._handoff(run_id, HandoffReason.UNSAFE_TO_RETRY, str(exc), record_active=active)
             if self.store.read_held_slots(run_id):
@@ -127,25 +149,105 @@ class Runner:
                 except (BudgetStop, SupervisorUnverified, StateConflict, OSError, ValueError, KeyError) as error:
                     self._record(run_id, "recovery_deferred", details={"explanation": str(error)})
         except BudgetStop as exc:
-            _, checkpoint = self._state(run_id)
-            limits = self.task.limits
-            if checkpoint.cost_microunits >= limits.max_cost_microunits or "ngân sách chi phí" in str(exc):
-                reason = HandoffReason.COST_LIMIT
-            elif checkpoint.active_ns >= limits.max_active_seconds * 1_000_000_000 or "thời gian" in str(exc):
-                reason = HandoffReason.TIME_LIMIT
-            else:
-                reason = HandoffReason.MISSING_EVIDENCE
-            self._stop_known_job(run_id, late=True)
-            self._handoff(run_id, reason, str(exc), record_active=active)
+            self._budget_handoff(run_id, exc, active)
         except RetryLimit as exc:
             self._handoff(run_id, HandoffReason.RETRY_LIMIT, str(exc))
         except (SupervisorUnverified, SnapshotError, StateConflict, OSError, ValueError, KeyError, TypeError) as exc:
-            self._stop_known_job(run_id)
-            self._handoff(run_id, HandoffReason.MISSING_EVIDENCE, str(exc), record_active=active)
+            self._unverified_handoff(run_id, exc, active)
         finally:
             if active:
                 self.ledger.record_active(self.segment, final=True)
         return status(self.store, run_id)
+
+    def _unverified_handoff(self, run_id: str, error: Exception, active: bool) -> None:
+        publications = self.store.read_publication(run_id)
+        conflict = next((item for item in reversed(publications) if item.get("reason") == "destination_conflict"), None)
+        if conflict:
+            self._destination_handoff(run_id, DestinationConflict(conflict["path"]), record_active=active)
+            return
+        control = self.store.read_run_control(run_id)
+        if control and control["stop_state"] == "stop_requested":
+            try:
+                self._deadline() if active else self.ledger.deadline_seconds(1)
+            except BudgetStop as budget_error:
+                self._budget_handoff(run_id, budget_error, active)
+                return
+        self._stop_known_job(run_id)
+        references = (self._save_json(run_id, {"kind": "document_publication", "records": publications}),) \
+            if publications else ()
+        self._handoff(run_id, HandoffReason.MISSING_EVIDENCE, str(error), record_active=active,
+                      evidence_ids=references)
+
+    def _budget_handoff(self, run_id: str, error: BudgetStop, active: bool) -> None:
+        _, checkpoint = self._state(run_id)
+        limits = self.task.limits
+        if checkpoint.cost_microunits >= limits.max_cost_microunits or "ngân sách chi phí" in str(error):
+            reason = HandoffReason.COST_LIMIT
+        elif checkpoint.active_ns >= limits.max_active_seconds * 1_000_000_000 or "thời gian" in str(error):
+            reason = HandoffReason.TIME_LIMIT
+        else:
+            reason = HandoffReason.MISSING_EVIDENCE
+        self._stop_known_job(run_id, late=True)
+        control = self.store.read_run_control(run_id)
+        missing_stop = bool(control and control["stop_state"] == "stop_requested" and self.store.read_held_slots(run_id))
+        explanation = str(error)
+        if missing_stop:
+            explanation += ". Cần biên nhận xác minh phiên đã kết thúc hoặc chưa từng mở"
+        self._handoff(run_id, reason, explanation, record_active=active, missing_stop=missing_stop)
+
+    def _pause_at_boundary(self, run_id: str, active: bool) -> bool:
+        try:
+            self._verify_authority()
+            view, checkpoint = self._state(run_id)
+            action = None
+            if checkpoint.state in ("launch_pending", "running", "gate_pending") or self.ledger.pending_active():
+                budget = self._deadline if active else self.ledger.deadline_seconds
+                while True:
+                    action = Recovery(self.ledger, self.supervisor).verify_pause(budget(5))
+                    if action.name != "follow":
+                        break
+                    self.job = action.operation, action.receipt["job_id"]
+                    if not active:
+                        self.ledger.record_active(self.segment)
+                        active = True
+                        budget = self._deadline
+                    self.wait(budget(self.poll_seconds))
+                    self._session_receipt(action.operation, self.supervisor.observe(action.operation, budget(5)))
+            pending = verify_pending_publications(self.store, Path(self.task.worktree), run_id)
+            if action and action.name == "collect":
+                self.job = None
+                publication_ids = {item["operation_id"] for item in pending}
+                if action.operation.operation_id not in publication_ids:
+                    step = next(step for step in self.workflow.steps if step.step_id == action.operation.step_id)
+                    if self._collect_output(action.operation, step, action.receipt)[0] == "unverified":
+                        raise SnapshotError("Đầu ra phiên chưa đủ bằng chứng để tiếp tục từ mốc dừng")
+            usage, boundary = self.ledger.close_for_pause(self.segment if active else None)
+            active = False
+            view, checkpoint = self._state(run_id)
+            target = self.store.current_review(run_id)
+            operations = [item["operation_id"] for item in pending]
+            references = list(action.references) if action else []
+            if pending:
+                references.append(self._save_json(run_id, {"kind": "paused_publications", "records": pending}))
+            if action and action.operation:
+                operations.append(action.operation.operation_id)
+            if target:
+                load(self.store, run_id, target["snapshot_evidence_id"])
+                references.append(target["snapshot_evidence_id"])
+            self.store.pause_run(run_id, view["sequence"], {
+                "run_id": run_id, "checkpoint_version": 1, "step_id": checkpoint.step_id,
+                "source_step_id": action.operation.step_id if action and action.operation
+                and action.operation.step_id != checkpoint.step_id else None,
+                "operation_refs": list(dict.fromkeys(operations)), "review_refs": [target["target_id"]] if target else [],
+                "evidence_ids": list(dict.fromkeys(references)), "usage": usage, "active_time_boundary": boundary,
+            })
+        except DestinationConflict as exc:
+            self._destination_handoff(run_id, exc, record_active=active)
+        except BudgetStop as exc:
+            self._budget_handoff(run_id, exc, active)
+        except (SupervisorUnverified, SnapshotError, StateConflict, OSError, ValueError, KeyError) as exc:
+            self._unverified_handoff(run_id, exc, active)
+        return active
 
     def _resume_action(self, run_id: str, recovery: Recovery, checkpoint: Checkpoint,
                        target: dict | None, pending: list[dict]) -> None:
@@ -271,6 +373,11 @@ class Runner:
         return ApprovedInputs(tuple(versions), tuple(manifest[path] for path in sorted(manifest))), refs
 
     def _agent(self, run_id: str, step: Step) -> None:
+        plan = self.store.read_run_plan(run_id)
+        if plan and any(item["step_id"] == step.step_id and item.get("input_mode") == "import" for item in plan["steps"]):
+            self._import_spec(run_id, step, plan["source"])
+            return
+        self._check_destinations(run_id, step)
         approved, snapshot_refs = self._approved(run_id, step)
         context_files = {}
         if not step.approved_inputs and step.order > 1:
@@ -316,9 +423,52 @@ class Runner:
                 self.wait(delay)
         self._launch(operation, step)
 
+    def _import_spec(self, run_id: str, step: Step, source: dict) -> None:
+        from wsx.catalog import read_spec_source
+
+        self._verify_authority()
+        root = Path(self.task.worktree)
+        destination, = step.outputs
+        if source["commit"] != self.task.base_commit:
+            raise StateConflict("Commit nguồn đặc tả không khớp lượt")
+        data = read_spec_source(Path(self.task.repo), source["commit"], source["path"])
+        if sha256(data).hexdigest() != source["sha256"]:
+            raise StateConflict("Hash đặc tả vừa nhập không khớp kế hoạch")
+        identity = sha256(f"{run_id}\0{step.step_id}\0spec_import".encode()).hexdigest()
+        operation = Operation(run_id, step.step_id, identity, identity)
+        if destination != source["path"]:
+            publish_documents(self.store, root, run_id, step.step_id, identity, {destination: data})
+        self._verify_import_destination(run_id, destination, source)
+        imported = {"kind": "spec_import", "run_id": run_id, "step_id": step.step_id,
+                    "source_commit": source["commit"], "source_path": source["path"],
+                    "source_digest": source["sha256"]}
+        snapshot = collect(self.store, operation, step.write_paths,
+                           [{"path": destination, "sha256": source["sha256"]}], imported)
+        reference = self._save_json(run_id, {**imported, "snapshot_ref": snapshot.evidence_id})
+        view, _ = self._state(run_id)
+        request = {"snapshot_sha256": snapshot.sha256, "output_status": "collected",
+                   "output_evidence_id": snapshot.evidence_id, "import_receipt_id": reference,
+                   "context_files": None, "tracks_dispatch": True}
+        self.store.reserve_import_gate(operation, view["sequence"], request, (reference, snapshot.evidence_id))
+        self._execute_gate(operation, step, snapshot)
+
+    def _verify_import_destination(self, run_id: str, destination: str, source: dict) -> None:
+        root = Path(self.task.worktree)
+        if source["path"] != destination:
+            check_document_destinations(self.store, run_id, root, (destination,))
+        try:
+            data = read_scoped(root, destination, max_bytes=1024 * 1024)
+        except SnapshotError as exc:
+            raise DestinationConflict(destination) from exc
+        if sha256(data).hexdigest() != source["sha256"]:
+            raise DestinationConflict(destination)
+
     def _launch(self, operation: Operation, step: Step) -> None:
         self._verify_authority()
         run_id = operation.run_id
+        self.store.require_running(run_id)
+        self.store.reacquire_session_slot(operation)
+        self._check_destinations(run_id, step)
         intent = self.store.read_operation(operation.operation_id)["request"]
         approved, snapshot_refs = self._approved(run_id, step)
         if (canonical_json(intent["approved"]) != canonical_json(asdict(approved) if approved else None)
@@ -351,6 +501,10 @@ class Runner:
                                - checkpoint.reserved_microunits + (capability.ceiling_microunits or 0),
                                limits.currency, approved_inputs=approved, diagnostics=diagnostics)
         receipt = self.supervisor.start(request, timeout, prepared=prepared)
+        if receipt["state"] == "not_started":
+            self._session_receipt(operation, receipt)
+            self.store.require_running(run_id)
+            raise SupervisorUnverified("Bộ giám sát chưa mở phiên")
         self._follow(operation, step, receipt, intent["context_files"])
 
     def _cost_capability(self) -> CostCapability | None:
@@ -371,6 +525,7 @@ class Runner:
                 self.job = operation, receipt["job_id"]
             self._session_receipt(operation, receipt)
             self._deadline()
+            self.store.require_running(run_id)
             now = self.clock()
             previous = progress
             progress = progress.update(receipt, now)
@@ -397,6 +552,7 @@ class Runner:
             silence_remaining = step.silence_timeout_seconds - (now - progress.observed_at_ns) / 1e9
             self.wait(self._deadline(min(self.poll_seconds, silence_remaining)))
             receipt = self.supervisor.observe(operation, self._deadline())
+        self.store.require_running(run_id)
         self._deadline()
         output_status, snapshot, evidence_id = output or self._collect_output(operation, step, receipt)
         self._gate(run_id, step, operation.attempt_id, snapshot, output_status, evidence_id,
@@ -431,6 +587,13 @@ class Runner:
 
     def _collect_output(self, operation: Operation, step: Step, receipt: dict) -> tuple[str, Snapshot | None, str]:
         run_id = operation.run_id
+        if self.store.read_run_plan(run_id) and step.step_id != "implement":
+            records = self.store.read_publication(run_id, operation.operation_id)
+            if records and records[0].get("reason") == "destination_conflict":
+                raise DestinationConflict(records[0]["path"])
+            if not records or records[0]["outcome"] != "published":
+                raise StateConflict("Chưa xác minh nhóm công bố tài liệu")
+            self._check_destinations(run_id, step)
         output_id = receipt.get("output_evidence_id")
         try:
             output = json.loads(self._evidence(run_id, output_id))
@@ -472,6 +635,10 @@ class Runner:
         stored = self.store.read_operation(operation.operation_id)
         req = stored["request"]
         kind = req["input_kind"]
+        if kind in ("attempt_output", "review_revision"):
+            self._check_destinations(run_id, step)
+        elif kind == "spec_import":
+            self._verify_import_destination(run_id, step.outputs[0], self.store.read_run_plan(run_id)["source"])
         view, _ = self._state(run_id)
         prepared = next((event["details"] for event in reversed(self.store.history(
             run_id, kind="approved_inputs_prepared",
@@ -488,7 +655,8 @@ class Runner:
             inputs = GateInput(operation, stored["gate_execution_id"], step.gate_id, step.gate_version,
                                kind, snapshot, req["output_status"], req["output_evidence_id"], view["task"],
                                prepared, step.outputs, req["context_files"], approved_snapshots)
-            self._record(run_id, "gate_dispatch", details=asdict(operation), evidence=(req["output_evidence_id"],))
+            with run_control_lock(self.store.path.parent, run_id, timeout=self._deadline()):
+                self._record(run_id, "gate_dispatch", details=asdict(operation), evidence=(req["output_evidence_id"],))
             receipt = self.gates.execute(inputs, self._deadline())
         receipt_id = self._save_json(run_id, receipt)
         view, _ = self._state(run_id)
@@ -503,6 +671,11 @@ class Runner:
             self._open_review(run_id, reviewer, snapshot, receipt_id,
                               passed=receipt["conclusion"] == "pass")
         elif receipt["conclusion"] == "fail":
+            if kind == "spec_import":
+                self._handoff(run_id, HandoffReason.UNSAFE_TO_RETRY,
+                              "Spec nguồn đã chốt không qua gate. Sửa nguồn và xác nhận kế hoạch mới.",
+                              evidence_ids=(*receipt["evidence_ids"], receipt_id))
+                return
             comparison, diagnostic, references = compare_failure(self.store, receipt)
             evidence = (*receipt["evidence_ids"], receipt_id, *references)
             if not any(event["details"]["segment"]["gate_execution_id"] == receipt["gate_execution_id"]
@@ -536,13 +709,24 @@ class Runner:
 
     def _open_review(self, run_id: str, step: Step, snapshot: Snapshot,
                      gate_evidence_id: str, *, passed: bool) -> None:
+        imported = snapshot.source.get("kind") == "spec_import"
+        source_step = self.workflow.steps[step.order - 2]
+        if imported:
+            self._verify_import_destination(run_id, source_step.outputs[0], self.store.read_run_plan(run_id)["source"])
+        elif snapshot.source.get("kind") in ("attempt_output", "review_revision"):
+            self._check_destinations(run_id, source_step)
         view, _ = self._state(run_id)
         target = {"target_id": uuid4().hex, "step_id": step.step_id, "owner_id": self.task.owner,
                   "version_digest": snapshot.sha256, "snapshot_evidence_id": snapshot.evidence_id,
-                  "gate_evidence_id": gate_evidence_id, "attempt_id": snapshot.attempt_id,
+                  "gate_evidence_id": gate_evidence_id, "attempt_id": None if imported else snapshot.attempt_id,
                   "paths": [entry.path for entry in snapshot.manifest],
-                  "actions": ["approve", "reject", "revise"] if passed else ["revise"]}
+                  "actions": ["approve", "reject"] if imported else
+                  ["approve", "reject", "revise"] if passed else ["revise"]}
         self.store.open_review(run_id, view["sequence"], target, (snapshot.evidence_id, gate_evidence_id))
+
+    def _check_destinations(self, run_id: str, step: Step) -> None:
+        if step.step_id != "implement" and self.store.read_run_plan(run_id):
+            check_document_destinations(self.store, run_id, Path(self.task.worktree), step.outputs)
 
     def _review(self, run_id: str, step: Step) -> None:
         target = self.store.current_review(run_id)
@@ -564,6 +748,8 @@ class Runner:
             original = self.workflow.steps[step.order - 2]
             try:
                 snapshot = self._revision(run_id, original, target, request, row["evidence"], signed_refs)
+            except (DestinationConflict, IsolationUnavailable):
+                raise
             except (TypeError, KeyError, ValueError, OSError) as exc:
                 view, _ = self._state(run_id)
                 self.store.invalidate_review_request(run_id, view["sequence"], request, str(exc), signed_refs)
@@ -589,6 +775,21 @@ class Runner:
                 or any(candidate[key] != value for key, value in expected.items())):
             raise ReviewError("Hồ sơ ứng viên không khớp lượt và đích")
         operation = Operation(run_id, original.step_id, target["attempt_id"], request["request_id"])
+        if self.store.read_run_plan(run_id):
+            entries = [ApprovedFile(**entry) for entry in candidate["manifest"]]
+            paths = {entry.path for entry in entries}
+            if len(paths) != len(entries) or paths != set(target["paths"]) or any(
+                not any(path_covers(root, path) for root in original.write_paths) for path in paths
+            ):
+                raise ReviewError("Manifest bản sửa phải khớp các tệp của đích duyệt")
+            directory = self.store.path.parent / "review-candidates" / run_id / target["target_id"]
+            documents = {entry.path: read_scoped(directory, entry.path, max_bytes=4 * 1024 * 1024)
+                         for entry in entries}
+            if any(sha256(documents[entry.path]).hexdigest() != entry.sha256 for entry in entries):
+                raise ReviewError("Nội dung bản sửa không khớp manifest đã ký")
+            self._verify_authority()
+            publish_documents(self.store, Path(self.task.worktree), run_id, original.step_id,
+                              operation.operation_id, documents, permit_revision=True)
         return collect(self.store, operation, original.write_paths, candidate["manifest"],
                        {"kind": "review_revision", "target_id": target["target_id"],
                         "request_id": request["request_id"], "owner_id": self.task.owner,
@@ -611,9 +812,9 @@ class Runner:
 
         try:
             receipt = replace(self.supervisor, transport=capture).stop(operation, job_id, timeout)
-            self._session_receipt(operation, receipt)
-            if receipt["state"] != "stopped_safe":
+            if receipt["state"] not in ("stopped_safe", "finished"):
                 raise SupervisorUnverified("Phản hồi chưa xác nhận dừng an toàn")
+            self._session_receipt(operation, receipt)
         except (SupervisorUnverified, StateConflict, BudgetStop, OSError, ValueError, KeyError) as exc:
             record_stop_evidence(self.store, operation, response=receipt, raw_response=raw_response,
                                  error=str(exc), late=late or isinstance(exc.__cause__, TimeoutError))
@@ -621,8 +822,21 @@ class Runner:
         record_stop_evidence(self.store, operation, response=receipt, raw_response=raw_response, late=late)
         return receipt
 
+    def _destination_handoff(self, run_id: str, conflict: DestinationConflict, *, record_active: bool) -> None:
+        records = self.store.read_publication(run_id)
+        evidence = (self._save_json(run_id, {"kind": "document_publication", "path": conflict.path,
+                                            "records": records}),)
+        self._handoff(run_id, HandoffReason.DESTINATION_CONFLICT, str(conflict),
+                      path=conflict.path, evidence_ids=evidence, record_active=record_active)
+        if self.store.read_held_slots(run_id):
+            try:
+                Recovery(self.ledger, self.supervisor).reconcile(5, abandon_unopened=True)
+            except (BudgetStop, SupervisorUnverified, StateConflict, OSError, ValueError, KeyError) as exc:
+                self._record(run_id, "recovery_deferred", details={"explanation": str(exc)}, evidence=evidence)
+
     def _handoff(self, run_id: str, reason: HandoffReason, explanation: str, *,
-                 evidence_ids: tuple[str, ...] = (), record_active: bool = True) -> None:
+                 evidence_ids: tuple[str, ...] = (), record_active: bool = True, path: str | None = None,
+                 missing_stop: bool = False) -> None:
         if record_active:
             self.ledger.record_active(self.segment)
         view, checkpoint = self._state(run_id)
@@ -635,13 +849,15 @@ class Runner:
             operation = self.store.read_operation(event["details"]["operation_id"])
             receipt = next(item for item in operation["receipts"]
                            if item["receipt_id"] == event["details"]["receipt_id"])
-            if receipt["conclusion"] in ("pass", "fail"):
+            if receipt["conclusion"] in ("pass", "fail") and receipt["input_kind"] != "spec_import":
                 verified.append(VerifiedResult(operation["step_id"], operation["attempt_id"],
                                                receipt["conclusion"], tuple(event["evidence_ids"])))
         write_handoff(self.store, run_id, view["sequence"], reason=reason, explanation=explanation,
                       open_items=(explanation,), rerun_risks=("Kiểm tra tác động đã ghi trước khi chạy lại",),
                       verified_results=tuple(verified), evidence_ids=evidence_ids,
-                      supplemental_requirements=(explanation,) if reason == HandoffReason.MISSING_EVIDENCE else ())
+                      supplemental_requirements=(explanation,)
+                      if reason == HandoffReason.MISSING_EVIDENCE or missing_stop else (),
+                      path=path)
 
 
 def status(store: StateStore, run_id: str) -> dict:

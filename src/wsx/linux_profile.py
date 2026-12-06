@@ -14,8 +14,8 @@ import socketserver
 import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
-from time import monotonic
+from tempfile import TemporaryDirectory, NamedTemporaryFile
+from time import monotonic, monotonic_ns
 
 
 _WRITE_FILE = (1 << 1) | (1 << 14)  # WRITE_FILE, TRUNCATE
@@ -26,6 +26,243 @@ _FILE_CHANGES = _WRITE_FILE | _REMOVE | sum(1 << bit for bit in range(6, 13))
 
 class IsolationUnavailable(OSError):
     """Thiếu môi trường hoặc bằng chứng cách ly bắt buộc."""
+
+
+class DestinationConflict(OSError):
+    def __init__(self, path: str):
+        self.path = path
+        super().__init__(f"destination_conflict: {path}. Lập và xác nhận lại với cấu hình có đích mới.")
+
+
+def _document_target(root: Path, name: str) -> Path:
+    from wsx.config import relative_path
+
+    target = root / relative_path(name, "document.path")
+    for parent in (target.parent, *target.parent.parents):
+        if not parent.is_relative_to(root):
+            break
+        try:
+            if not stat.S_ISDIR(parent.lstat().st_mode) or parent.resolve() != parent:
+                raise DestinationConflict(name)
+        except FileNotFoundError:
+            continue
+    return target
+
+
+def _document_identity(path: Path, *, staged: bool = False) -> dict | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink not in ((1, 2) if staged else (1,)):
+        raise DestinationConflict(path.name)
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        data = stream.read(4 * 1024 * 1024 + 1)
+        after = os.fstat(stream.fileno())
+    if (len(data) > 4 * 1024 * 1024 or not os.path.samestat(info, before)
+            or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns
+            or not os.path.samestat(after, path.lstat())):
+        raise DestinationConflict(path.name)
+    return {"device": info.st_dev, "inode": info.st_ino, "sha256": sha256(data).hexdigest()}
+
+
+def _flush_directory(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _private_document_write(root: Path, target: Path) -> bool:
+    if sys.platform != "linux":
+        return False
+    for path in (target, target.parent, *target.parent.parents):
+        if not path.is_relative_to(root.parent):
+            break
+        info = path.lstat()
+        if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+    return True
+
+
+def publication_clock_source() -> str | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        return "linux-monotonic:" + Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+
+
+def _owned_documents(store, run_id: str) -> dict[str, dict]:
+    return {entry["path"]: entry["next"] for record in store.read_publication(run_id)
+            if record["outcome"] == "published" for entry in record["entries"]}
+
+
+def check_document_destinations(store, run_id: str, root: Path, names: tuple[str, ...]) -> None:
+    owned = _owned_documents(store, run_id)
+    for name in names:
+        target = _document_target(root, name)
+        try:
+            current = _document_identity(target)
+        except DestinationConflict as exc:
+            raise DestinationConflict(name) from exc
+        if current != owned.get(name):
+            raise DestinationConflict(name)
+
+
+def verify_pending_publications(store, root: Path, run_id: str) -> list[dict]:
+    """Đọc và xác minh phần đã công bố và phần sẽ được phục hồi sau mốc dừng."""
+    from wsx.run_lock import _file_lock
+
+    with _file_lock(store.path.parent / "locks" / "publications", run_id, run_id):
+        pending = []
+        for record in store.read_publication(run_id):
+            if record["outcome"] == "handed_off":
+                if record.get("reason") == "destination_conflict":
+                    raise DestinationConflict(record["path"])
+                raise IsolationUnavailable(record["detail"])
+            if record["outcome"] != "pending":
+                continue
+            stage = root.parent / ".wsx-publications" / run_id / record["operation_id"]
+            if stage.resolve() != stage:
+                raise IsolationUnavailable("Thư mục công bố chuyển hướng")
+            for entry in record["entries"]:
+                path = entry["path"]
+                target = _document_target(root, path)
+                current = _document_identity(target, staged=True)
+                if current == entry["next"]:
+                    continue
+                if current != entry["previous"]:
+                    raise DestinationConflict(path)
+                if not entry["stage"] or _document_identity(stage / entry["stage"]) != entry["next"]:
+                    raise IsolationUnavailable(f"Thiếu bằng chứng tệp công bố: {path}")
+            pending.append(record)
+        return pending
+
+
+def publish_documents(store, root: Path, run_id: str, step_id: str, operation_id: str,
+                      documents: dict[str, bytes], *, permit_revision: bool = False, on_boundary=None) -> dict:
+    """Công bố cả nhóm theo nhật ký lưu trước khi ghi và đối chiếu inode khi chạy lại."""
+    from wsx.run_lock import _file_lock
+
+    lock_dir = store.path.parent / "locks" / "publications"
+    with _file_lock(lock_dir, run_id, run_id):
+        records = store.read_publication(run_id, operation_id)
+        record = records[0] if records else {"run_id": run_id, "step_id": step_id,
+            "operation_id": operation_id, "outcome": "pending", "entries": []}
+        stage = root.parent / ".wsx-publications" / run_id / operation_id
+        expected = {name: sha256(data).hexdigest() for name, data in documents.items()}
+        path = None
+        try:
+            if record.get("reason") == "destination_conflict":
+                raise DestinationConflict(record["path"])
+            if record["outcome"] == "handed_off":
+                raise IsolationUnavailable(record["detail"])
+            if records:
+                if (record["step_id"] != step_id or
+                        {entry["path"]: entry["next"]["sha256"] for entry in record["entries"]} != expected):
+                    raise IsolationUnavailable("Nội dung không khớp ý định công bố đã lưu")
+            else:
+                clock = publication_clock_source()
+                if clock:
+                    segments = store.history(run_id, kind="active_usage")
+                    previous = segments[-1]["details"] if segments else None
+                    if previous and not previous["final"] and previous["clock_source"] == clock:
+                        record["active_boundary"] = {"segment_id": previous["segment_id"], "clock_source": clock,
+                                                     "start_ns": previous["start_ns"], "observed_ns": monotonic_ns()}
+                owned = _owned_documents(store, run_id)
+                for path in sorted(documents):
+                    target = _document_target(root, path)
+                    current = _document_identity(target)
+                    if current != owned.get(path):
+                        raise DestinationConflict(path)
+                    if current is not None and current["sha256"] == expected[path]:
+                        record["entries"].append({"path": path, "previous": current, "next": current, "stage": None})
+                        continue
+                    if current is not None and (not permit_revision or not _private_document_write(root, target)):
+                        raise IsolationUnavailable(f"Chưa xác minh quyền ghi riêng: {path}")
+                    stage.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    if stage.resolve() != stage:
+                        raise IsolationUnavailable("Thư mục công bố chuyển hướng")
+                    with NamedTemporaryFile(dir=stage, delete=False) as stream:
+                        stream.write(documents[path])
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    prepared = Path(stream.name)
+                    record["entries"].append({"path": path, "previous": current,
+                                              "next": _document_identity(prepared), "stage": prepared.name})
+                if stage.exists():
+                    for directory in (stage, stage.parent, stage.parent.parent, stage.parent.parent.parent):
+                        _flush_directory(directory)
+                store.save_publication(record)
+            if on_boundary:
+                on_boundary("before_validation", None)
+            for entry in record["entries"]:
+                path = entry["path"]
+                current = _document_identity(_document_target(root, path), staged=True)
+                if current != entry["next"] and (record["outcome"] == "published" or current != entry["previous"]):
+                    raise DestinationConflict(path)
+            for entry in record["entries"]:
+                path = entry["path"]
+                target = _document_target(root, path)
+                prepared = stage / entry["stage"] if entry["stage"] else None
+                next_identity = entry["next"]
+                current = _document_identity(target, staged=True)
+                if current != next_identity:
+                    prior = entry["previous"]
+                    if record["outcome"] == "published" or current != prior:
+                        raise DestinationConflict(path)
+                    if prepared is None or _document_identity(prepared) != next_identity:
+                        raise IsolationUnavailable(f"Thiếu bằng chứng tệp công bố: {path}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    _document_target(root, path)
+                    if on_boundary:
+                        on_boundary("before_write", path)
+                    _document_target(root, path)
+                    if prior is None:
+                        try:
+                            os.link(prepared, target)
+                        except FileExistsError as exc:
+                            raise DestinationConflict(path) from exc
+                    else:
+                        if not permit_revision or not _private_document_write(root, target):
+                            raise IsolationUnavailable(f"Chưa xác minh quyền ghi riêng: {path}")
+                        if _document_identity(target) != prior:
+                            raise DestinationConflict(path)
+                        os.replace(prepared, target)
+                parent = target.parent
+                while parent.is_relative_to(root):
+                    _flush_directory(parent)
+                    if parent == root:
+                        break
+                    parent = parent.parent
+                if prepared is not None:
+                    prepared.unlink(missing_ok=True)
+                    _flush_directory(stage)
+                if _document_identity(target) != next_identity:
+                    raise DestinationConflict(path)
+                if on_boundary:
+                    on_boundary("after_write", path)
+            for entry in record["entries"]:
+                path = entry["path"]
+                if _document_identity(_document_target(root, path)) != entry["next"]:
+                    raise DestinationConflict(path)
+            record["outcome"] = "published"
+            store.save_publication(record)
+            return record
+        except DestinationConflict as exc:
+            path = path or exc.path
+            record.update(outcome="handed_off", reason="destination_conflict", path=path)
+            store.save_publication(record)
+            raise DestinationConflict(path) from exc
+        except IsolationUnavailable as exc:
+            record.update(outcome="handed_off", reason="missing_evidence", path=path, detail=str(exc))
+            store.save_publication(record)
+            raise
 
 
 def _landlock_calls():
@@ -258,8 +495,13 @@ assert p.read_text() == 'đã sửa'
 
         workspace = directory / "workspace"
         description = {"roots": roots, "approved": manifest, "step_id": operation["step_id"]}
+        execution_plan = self.store.read_run_plan(operation["run_id"]) if "run_id" in operation else None
+        if execution_plan and operation["step_id"] != "implement":
+            description["publication"] = {key: operation[key] for key in ("run_id", "operation_id")}
         saved = _read(directory / "workspace.json")
         if saved is None:
+            if "publication" in description:
+                check_document_destinations(self.store, operation["run_id"], self.worktree, expected_outputs)
             workspace.mkdir()
             baseline = _manifest(self.worktree, roots, deadline)
             _copy_tree(self.worktree, workspace, deadline)
@@ -334,6 +576,19 @@ if contracts:
         workspace = directory / "workspace"
         staged = _manifest(workspace, saved["roots"], deadline)
         baseline = saved["baseline"]
+        if publication := saved.get("publication"):
+            expected = set(self.store.read_operation(publication["operation_id"])["request"]["expected_outputs"])
+            documents = {
+                name: read_scoped(workspace, name)
+                for name, digest in staged.items() if digest not in (baseline.get(name), saved["markers"].get(name))
+            }
+            if documents.keys() - expected:
+                raise IsolationUnavailable("Phiên tạo tài liệu ngoài danh sách đầu ra của adapter")
+            if any(sha256(data).hexdigest() != staged[name] for name, data in documents.items()):
+                raise IsolationUnavailable("Đầu ra thay đổi sau khi thu")
+            publish_documents(self.store, self.worktree, publication["run_id"], saved["step_id"],
+                              publication["operation_id"], documents, permit_revision=True)
+            return
         current = _manifest(self.worktree, saved["roots"], deadline)
         for name, digest in baseline.items():
             if name not in staged or current.get(name) not in (digest, staged[name]):

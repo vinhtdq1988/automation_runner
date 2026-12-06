@@ -103,6 +103,17 @@ class UsageLedger:
             return entries[-1]["details"]
         return None
 
+    def close_for_pause(self, segment: ActiveSegment | None) -> tuple[dict, str | None]:
+        if segment is not None:
+            self.record_active(segment, final=True)
+        if self.pending_active() is not None:
+            raise BudgetStop("Chưa xác minh mốc đóng của khoảng hoạt động")
+        _, checkpoint, limits = self._state()
+        entries = self.store.history(self.run_id, kind="active_usage")
+        usage = {"retries_used": checkpoint.retries, "active_seconds_used": checkpoint.active_ns / 1e9,
+                 "cost_microunits_used": checkpoint.cost_microunits, "currency": limits.currency}
+        return usage, entries[-1]["recorded_at"] if entries else None
+
     def verify_evidence(self, references: list[str] | tuple[str, ...]) -> None:
         if (not isinstance(references, (list, tuple)) or not references
                 or any(not isinstance(reference, str) for reference in references)

@@ -353,10 +353,13 @@ async function suite() {
     const setup = require(join(ext.extensionPath, 'dist/src/setup'));
     const { checkConnection, hostId, prepareDemo } = setup;
     const commands = await vscode.commands.getCommands(true);
-    for (const command of ['setup', 'demo', 'start', 'refresh', 'resume', 'snapshot', 'request', 'submit',
+    for (const command of ['setup', 'reconfigure', 'demo', 'start', 'refresh', 'resume', 'snapshot', 'request', 'submit',
         'open', 'openRecent', 'recent', 'copyRunId']) {
         assert.ok(commands.includes(`wsx.${command}`));
     }
+    assert.deepEqual(ext.packageJSON.contributes.views.wsx.map(({ id, name }) => [id, name]), [
+        ['wsx.settings', 'Cài đặt'], ['wsx.runs', 'Vận hành'], ['wsx.history', 'Lịch sử vận hành'],
+    ]);
     if (process.env.WSX_HOST_RESTRICTED === 'true') {
         assert.equal(vscode.workspace.isTrusted, false);
         const before = vscode.tasks.taskExecutions.length;
@@ -387,6 +390,22 @@ async function suite() {
     const demo = { ...prepared, connection: { ...prepared.connection, stateDir } };
     const cli = (...args) => readWsx(demo.connection, ...args);
     await cli('configure-scheduler', '--max-sessions', '1', '--worktree-root', worktreeRoot);
+    const configure = setup.configure;
+    let configurationAttempts = 0;
+    try {
+        setup.configure = async () => ++configurationAttempts === 1
+            ? { ...demo.connection, preparedTask: demo.task } : undefined;
+        await vscode.commands.executeCommand('wsx.setup');
+        await vscode.commands.executeCommand('wsx.setup');
+        assert.equal(configurationAttempts, 1);
+        await vscode.commands.executeCommand('wsx.reconfigure');
+        await vscode.commands.executeCommand('wsx.setup');
+        assert.equal(configurationAttempts, 2);
+        await vscode.commands.executeCommand('wsx.history.focus');
+        await vscode.commands.executeCommand('wsx.runs.focus');
+    } finally {
+        setup.configure = configure;
+    }
     const control = join(demo.connection.stateDir, 'fixture-control.json');
     writeFileSync(control, JSON.stringify({ interrupt: { point: 'session.after', step: 'plan', input_kind: null } }));
     const memory = new Map();

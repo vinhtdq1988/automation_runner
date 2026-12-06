@@ -3,8 +3,9 @@ import { realpath } from 'node:fs/promises';
 import { basename } from 'node:path';
 import * as vscode from 'vscode';
 import {
-    Connection, decodeAccepted, decodeProgress, decodeSchedulerStatus, Observation, ProgressStage, ProgressState,
-    RecentRun, RunRef, SchedulerStatus,
+    Connection, decodeAccepted, decodeLoopProgress, decodePlanAccepted, decodeProgress, decodeRunControlReceipt,
+    decodeSchedulerStatus, ExecutionPlan, Observation, ProgressStage, ProgressState, RecentRun, RunRef,
+    SchedulerStatus, WsxCommandError,
     Status, observe, pathKey, probeNavigation, readObservation, readWsx, runKey, sameRun, wsxArgs,
 } from './protocol';
 
@@ -36,6 +37,7 @@ export interface Selection {
     connection: Connection;
     ref: RunRef;
     taskFile?: string;
+    lastConfirmedAt?: string;
 }
 
 interface RecentSelection extends Selection {
@@ -45,6 +47,23 @@ interface RecentSelection extends Selection {
 interface NavigationState {
     selected?: Selection;
     recent: RecentSelection[];
+}
+
+type RunWrite =
+    | { action: 'enqueue'; id: string; planId: string }
+    | { action: 'stop' | 'continue'; id: string; runId: string; revision: number };
+
+type WriteIdentity = [host: string, workspace: string, stateDir: string, contextId: string];
+
+function writeIdentity(connection: Connection): WriteIdentity | undefined {
+    const ctx = connection.context;
+    if (!ctx || pathKey(ctx.workspace) !== pathKey(connection.workspace) ||
+        pathKey(ctx.state_dir) !== pathKey(connection.stateDir)) { return undefined; }
+    return [connection.host, pathKey(connection.workspace), pathKey(connection.stateDir), ctx.context_id];
+}
+
+function writeKey(identity: WriteIdentity, request: RunWrite): string {
+    return JSON.stringify([...identity, request.action, request.action === 'enqueue' ? request.planId : request.runId]);
 }
 
 export class Runs implements vscode.Disposable {
@@ -60,6 +79,7 @@ export class Runs implements vscode.Disposable {
     readonly onChange = this.change.event;
     private readonly timer = setInterval(() => { void this.refresh(); }, 2000);
     private readonly pending = new Set<string>();
+    private readonly sending = new Set<string>();
     private reading?: { selection: Selection; settled: Promise<void> };
     private schedulerReading?: { connection: Connection; settled: Promise<void> };
     private visible = false;
@@ -92,6 +112,7 @@ export class Runs implements vscode.Disposable {
         const selected = this.selection;
         if (connection && selected && selected.ref.host === connection.host &&
             pathKey(selected.connection.workspace) === pathKey(connection.workspace) &&
+            pathKey(selected.ref.stateDir) === pathKey(connection.stateDir) && selected.connection.mode === connection.mode &&
             pathKey(selected.connection.executable) === pathKey(connection.executable)) {
             this.selection = { ...selected, connection: { ...connection, stateDir: selected.ref.stateDir } };
         }
@@ -99,6 +120,7 @@ export class Runs implements vscode.Disposable {
         this.schedulerReading = undefined;
         this.change.fire();
         void this.refresh(true);
+        if (connection) { void this.replayPlans(connection).catch(error => this.log.appendLine(String(error))); }
     }
 
     async select(connection?: Connection, runId?: string, label?: string, taskFile?: string): Promise<void> {
@@ -131,6 +153,15 @@ export class Runs implements vscode.Disposable {
         await this.openSaved(saved);
     }
 
+    async openById(connection: Connection, runId: string): Promise<void> {
+        const ref = { host: connection.host, stateDir: connection.stateDir, runId, created: false };
+        const previous = this.recent.find(item => item.ref.runId === runId &&
+            pathKey(item.ref.workspace ?? item.connection.workspace) === pathKey(connection.workspace) &&
+            pathKey(item.ref.stateDir) === pathKey(connection.context?.state_dir ?? connection.stateDir));
+        await this.openSaved({ connection, ref: { ...ref, label: previous?.ref.label },
+            taskFile: previous?.taskFile });
+    }
+
     private async openSaved(saved: Selection): Promise<void> {
         this.requireConnection(saved.connection);
         if (!this.matchesContext(saved)) { throw new Error('Kết nối đã lưu thuộc ngữ cảnh khác.'); }
@@ -140,15 +171,20 @@ export class Runs implements vscode.Disposable {
             if (saved.ref.workspace !== undefined && pathKey(stateDir) !== pathKey(saved.ref.stateDir)) {
                 throw new Error('Đường dẫn kho trạng thái đã đổi.');
             }
+            if (saved.connection.context && pathKey(stateDir) !== pathKey(saved.connection.context.state_dir)) {
+                throw new Error('Kho trạng thái khác ngữ cảnh đã xác minh.');
+            }
             const connection = await probeNavigation({ ...saved.connection, stateDir });
             const selection = { ...saved, connection,
                 ref: { ...saved.ref, workspace: connection.workspace, stateDir, created: true } };
             const observation = await this.loadObservation(selection);
             if (this.opening !== opening) { return; }
             this.requireConnection(connection);
+            selection.lastConfirmedAt = observation.readAt?.toISOString();
             this.show(selection, observation);
             await this.remember(selection, observation.progress?.display_name, true);
-            void this.refreshScheduler(connection);
+            void this.replayControls(selection).catch(error => this.log.appendLine(String(error)));
+            void this.refreshScheduler(this.connection ?? connection);
         } finally {
             if (this.opening === opening) { this.opening = undefined; }
         }
@@ -178,7 +214,7 @@ export class Runs implements vscode.Disposable {
     private async remember(selection: Selection, name: string | null | undefined, touch: boolean): Promise<void> {
         const previous = this.navigation.recent.find(item => sameRun(item.ref, selection.ref));
         const label = name?.trim() || selection.ref.label;
-        if (!touch && previous && label === previous.ref.label &&
+        if (!touch && previous && label === previous.ref.label && selection.lastConfirmedAt === previous.lastConfirmedAt &&
             sameRun(this.navigation.selected?.ref, selection.ref)) { return; }
         selection.ref.label = label;
         const entry = { ...selection, ref: { ...selection.ref, workspace: selection.connection.workspace,
@@ -195,7 +231,7 @@ export class Runs implements vscode.Disposable {
         const selection = this.selection;
         const connection = selection?.connection ?? this.connection;
         if (!connection || !this.inCurrentWorkspace(connection)) { return Promise.resolve(); }
-        const scheduler = this.refreshScheduler(connection);
+        const scheduler = this.refreshScheduler(this.connection ?? connection);
         const run = selection ? this.refreshRun(selection, force) : this.restoreSelection();
         return Promise.all([run, scheduler]).then(() => undefined);
     }
@@ -210,6 +246,10 @@ export class Runs implements vscode.Disposable {
             if (message !== this.restoreError) {
                 this.restoreError = message;
                 this.log.appendLine(`Không khôi phục được lượt ${saved.ref.runId}: ${message}`);
+            }
+            if (!this.selection && !this.opening && this.navigation.selected === saved && this.matchesContext(saved)) {
+                const readAt = saved.lastConfirmedAt ? new Date(saved.lastConfirmedAt) : undefined;
+                this.show(saved, { readAt, error: message });
             }
         }
     }
@@ -227,7 +267,7 @@ export class Runs implements vscode.Disposable {
         if (this.schedulerReading?.connection === connection) { return this.schedulerReading.settled; }
         const read = { connection, settled: Promise.resolve() };
         this.schedulerReading = read;
-        const current = () => this.schedulerReading === read && (this.selection?.connection ?? this.connection) === connection;
+        const current = () => this.schedulerReading === read && (this.connection ?? this.selection?.connection) === connection;
         read.settled = (async () => {
             try {
                 const capability = connection.enqueue === undefined ? await probeNavigation(connection) : connection;
@@ -255,7 +295,10 @@ export class Runs implements vscode.Disposable {
         const { ref, connection } = selection;
         const capability = connection.progress === undefined ? await probeNavigation(connection) : connection;
         if (capability.progress) {
-            const progress = decodeProgress(await readObservation(capability, 'progress', '--run', ref.runId));
+            const args = ['progress', '--run', ref.runId];
+            const progress = capability.loopProgress
+                ? decodeLoopProgress(await readObservation(capability, ...args, '--format-version', '2'))
+                : decodeProgress(await readObservation(capability, ...args));
             if (progress.run_id !== ref.runId || !await sameStore(connection, progress.state_dir)) {
                 throw new Error('Bản đọc tiến trình thuộc lượt hoặc kho khác.');
             }
@@ -281,9 +324,11 @@ export class Runs implements vscode.Disposable {
                 return;
             }
             this.observation = observation;
+            selection.lastConfirmedAt = observation.readAt?.toISOString();
             const firstRead = !selection.ref.created;
             selection.ref.created = true;
             await this.remember(selection, progress?.display_name, firstRead);
+            if (current()) { await this.replayControls(selection); }
         } catch (error) {
             if (!current()) { return; }
             const message = (error as Error).message;
@@ -315,6 +360,130 @@ export class Runs implements vscode.Disposable {
         const updated = { ...this.state.get<Record<string, string>>('launchRequests', {}) };
         delete updated[key];
         await this.state.update('launchRequests', updated);
+    }
+
+    canControl(action: 'stop' | 'continue'): boolean {
+        const selection = this.selection;
+        const { progress, error } = this.observation;
+        if (!selection || !selection.connection.runControl || error || !vscode.workspace.isTrusted ||
+            progress?.schema_version !== 2 || !progress.allowed_actions.includes(action)) { return false; }
+        const identity = writeIdentity(selection.connection);
+        const pending = this.savedWrites();
+        return !!identity && progress.run_id === selection.ref.runId && progress.context_id === identity[3] &&
+            this.matchesContext(selection) && !(['stop', 'continue'] as const).some(operation =>
+                pending[writeKey(identity, { action: operation, id: '', runId: progress.run_id, revision: 0 })]);
+    }
+
+    async control(action: 'stop' | 'continue', selection: Selection): Promise<void> {
+        const progress = this.observation.progress;
+        const identity = writeIdentity(selection.connection);
+        if (selection !== this.selection || !identity || !this.canControl(action) || progress?.schema_version !== 2) {
+            throw new Error('Làm mới tiến trình của đúng lượt trước khi điều khiển.');
+        }
+        await this.sendWrite(selection.connection, identity, { action, id: randomUUID(), runId: selection.ref.runId,
+            revision: progress.observation_revision }, () => this.selection === selection);
+        await this.refresh(true);
+    }
+
+    async startPlan(connection: Connection, plan: ExecutionPlan): Promise<void> {
+        const identity = writeIdentity(connection);
+        if (!identity || plan.context_id !== identity[3] || plan.state !== 'confirmed' || !plan.ready_to_run) {
+            throw new Error('Cần xác nhận kế hoạch trong đúng ngữ cảnh trước khi chạy.');
+        }
+        const selected = this.selection;
+        const request: RunWrite = { action: 'enqueue', id: randomUUID(), planId: plan.plan_id };
+        await this.sendWrite(connection, identity, this.savedWrites()[writeKey(identity, request)] ?? request,
+            () => this.currentWriteConnection(identity) && this.selection === selected);
+    }
+
+    private savedWrites(): Record<string, RunWrite> {
+        return this.state.get<Record<string, RunWrite>>('runControlRequests', {});
+    }
+
+    private currentWriteConnection(identity: WriteIdentity): boolean {
+        return !!this.connection && JSON.stringify(writeIdentity(this.connection)) === JSON.stringify(identity);
+    }
+
+    private async replayPlans(connection: Connection): Promise<void> {
+        const identity = writeIdentity(connection);
+        if (!identity || !connection.executionPlan || !vscode.workspace.isTrusted) { return; }
+        const selected = this.selection;
+        for (const [key, request] of Object.entries(this.savedWrites())) {
+            if (request.action === 'enqueue' && key === writeKey(identity, request)) {
+                await this.sendWrite(connection, identity, request,
+                    () => this.currentWriteConnection(identity) && this.selection === selected);
+            }
+        }
+    }
+
+    private async replayControls(selection: Selection): Promise<void> {
+        const identity = writeIdentity(selection.connection);
+        if (!identity || !selection.connection.runControl) { return; }
+        const progress = this.observation.progress;
+        if (progress?.schema_version !== 2 || progress.context_id !== identity[3]) { return; }
+        for (const [key, request] of Object.entries(this.savedWrites())) {
+            if (request.action !== 'enqueue' && request.runId === selection.ref.runId && key === writeKey(identity, request)) {
+                await this.sendWrite(selection.connection, identity, request, () => this.selection === selection);
+            }
+        }
+    }
+
+    private async sendWrite(connection: Connection, identity: WriteIdentity, request: RunWrite,
+        current: () => boolean): Promise<void> {
+        this.requireConnection(connection);
+        const key = writeKey(identity, request);
+        if (this.sending.has(key)) { return; }
+        this.sending.add(key);
+        const forget = async () => {
+            const pending = { ...this.savedWrites() };
+            if (pending[key]?.id !== request.id) { return; }
+            delete pending[key];
+            await this.state.update('runControlRequests', pending);
+        };
+        try {
+            await this.state.update('runControlRequests', { ...this.savedWrites(), [key]: request });
+            const args = ['--context', identity[3], '--request-id', request.id];
+            if (request.action === 'enqueue') {
+                const result = decodePlanAccepted(await readWsx<unknown>(connection, 'enqueue',
+                    ...args, '--plan', request.planId));
+                if (result.context_id !== identity[3] || result.plan_id !== request.planId ||
+                    !await sameStore(connection, result.state_dir)) { throw new Error('Biên nhận thuộc kế hoạch hoặc kho khác.'); }
+                if (current()) { await this.select(connection, result.run_id, result.display_name ?? result.run_id); }
+                await forget();
+            } else {
+                const result = decodeRunControlReceipt(await readWsx<unknown>(connection, request.action,
+                    ...args, '--run', request.runId, '--expected-revision', String(request.revision)));
+                if (result.context_id !== identity[3] || result.run_id !== request.runId || result.request_id !== request.id) {
+                    throw new Error('Biên nhận điều khiển thuộc yêu cầu khác.');
+                }
+                await forget();
+                if (current()) {
+                    const observed = result.current_observation === undefined ? result : result.current_observation;
+                    if (!observed || observed.observation_revision > (this.observation.progress?.observation_revision ?? -1)) {
+                        this.observation = { ...this.observation, error: 'Đang đối chiếu biên nhận với tiến trình.' };
+                        void this.refresh(true);
+                    }
+                    const explanations: Record<string, string> = {
+                        stale_revision: 'Tiến trình đã đổi. Đọc lại trạng thái trước khi thao tác.',
+                        stop_in_progress: 'Đang đối chiếu mốc dừng.',
+                        already_paused: 'Lượt đã dừng.',
+                        already_terminal: 'Lượt đã kết thúc.',
+                        not_paused: 'Lượt chưa có mốc dừng.',
+                    };
+                    this.notice = result.request_outcome === 'accepted' ? undefined :
+                        `Lượt ${result.run_id} · ${explanations[result.reason ?? result.request_outcome] ?? result.request_outcome}`;
+                }
+            }
+        } catch (error) {
+            const confirmed = error instanceof WsxCommandError && error.kind === 'response' &&
+                error.response?.error !== 'state_busy';
+            if (confirmed) { await forget(); }
+            if (current() && !confirmed) { this.observation = { ...this.observation, error: (error as Error).message }; }
+            throw error;
+        } finally {
+            this.sending.delete(key);
+            if (current()) { this.change.fire(); }
+        }
     }
 
     async resume(): Promise<void> {

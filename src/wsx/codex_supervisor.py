@@ -13,9 +13,9 @@ from time import monotonic, monotonic_ns, sleep
 from typing import Protocol
 
 from wsx.config import TaskConfig, canonical_json, config_digest, path_covers
-from wsx.run_lock import run_lock
+from wsx.run_lock import run_control_lock, run_lock
 from wsx.snapshots import read_scoped
-from wsx.state import StateStore
+from wsx.state import StateStore, StopRequested
 
 
 IDENTITY = ("run_id", "step_id", "attempt_id", "operation_id")
@@ -202,7 +202,8 @@ class CodexSupervisor:
         arguments = request["request"]
         job_deadline_ns = monotonic_ns() + arguments["remaining_active_ns"]
         request_hash = config_digest({"request": arguments, "prepared": request["prepared"]})
-        if previous := _read(directory / "job.json"):
+        previous = _read(directory / "job.json")
+        if previous and not (directory / "unopened.json").is_file():
             if previous["request_sha256"] != request_hash:
                 raise ValueError("Mã thao tác đã gắn với lời gọi mở phiên khác")
             return
@@ -238,9 +239,11 @@ class CodexSupervisor:
                  "--skip-git-repo-check", "--cd", "/workspace", "-"]
         command = self.profile.command(directory, arguments, stored if prepared else None, codex,
                                        Path(admission["socket"]), _remaining(deadline))
+        (directory / "unopened.json").unlink(missing_ok=True)
+        (directory / "start.json").unlink(missing_ok=True)
         # Sau khi ghi ý định này, thiếu biên nhận mở phiên được coi là chưa xác minh.
         _write(directory / "job.json", {"request_sha256": request_hash, "prepared": prepared,
-                                       "command": command, "prompt": prompt,
+                                       "command": command, "prompt": prompt, "run_id": self.run_id,
                                        "deadline_ns": job_deadline_ns})
         monitor = subprocess.Popen([sys.executable, "-I", "-m", "wsx.codex_supervisor", str(directory)],
                                    cwd=self.root, start_new_session=True, stdin=subprocess.DEVNULL,
@@ -254,8 +257,9 @@ class CodexSupervisor:
         _write(directory / "sequence.json", {"value": counter})
         receipt = {"sequence": counter, "receipt_id": f"{directory.name}:{counter}"}
         journal = _read(directory / "job.json")
-        if journal is None:
-            proof = self._evidence({**identity, "journal_absent": str(directory)})
+        if journal is None or (directory / "unopened.json").is_file():
+            proof = self._evidence({**identity, "journal_absent": journal is None,
+                                    "unopened": _read(directory / "unopened.json")})
             return {**receipt, "state": "not_started", "evidence_ids": [proof]}
         started = _read(directory / "started.json")
         ended = _read(directory / "ended.json")
@@ -339,19 +343,30 @@ def _monitor(directory: Path) -> None:
     """Tiến trình riêng giữ vòng đời job sau khi tiến trình CLI biến mất."""
     _write(directory / "monitor.json", _process(os.getpid()))
     journal = _read(directory / "job.json")
-    if monotonic_ns() >= journal["deadline_ns"] or (directory / "stop.json").exists():
-        return
     prompt = directory / "prompt.txt"
     prompt.write_text(journal["prompt"], encoding="utf-8")
-    with (ExitStack() as resources,
-          (directory / "events.jsonl").open("xb") as log, (directory / "stderr.log").open("xb") as errors,
-          (directory / "namespace.json").open("x+b") as namespace):
+    with ExitStack() as resources:
         executable, *args = journal["command"]
-        command = [executable, "--info-fd", str(namespace.fileno()), *args]
-        with prompt.open("rb") as stdin:
-            child = subprocess.Popen(command, stdin=stdin, stdout=log, stderr=errors,
-                                     cwd=directory, start_new_session=True, pass_fds=(namespace.fileno(),))
-        start_ns = monotonic_ns()
+        state_dir = directory.parents[2]
+        run_id = journal["run_id"]
+        with run_control_lock(state_dir, run_id, timeout=max(0, (journal["deadline_ns"] - monotonic_ns()) / 1e9)):
+            try:
+                StateStore(state_dir, read_only=True).require_running(run_id)
+            except StopRequested:
+                _write(directory / "unopened.json", {"run_id": run_id, "reason": "stop_requested"})
+                return
+            if monotonic_ns() >= journal["deadline_ns"] or (directory / "stop.json").exists():
+                _write(directory / "unopened.json", {"run_id": run_id, "reason": "cancelled_before_spawn"})
+                return
+            log = resources.enter_context((directory / "events.jsonl").open("xb"))
+            errors = resources.enter_context((directory / "stderr.log").open("xb"))
+            namespace = resources.enter_context((directory / "namespace.json").open("x+b"))
+            command = [executable, "--info-fd", str(namespace.fileno()), *args]
+            with prompt.open("rb") as stdin:
+                child = subprocess.Popen(command, stdin=stdin, stdout=log, stderr=errors,
+                                         cwd=directory, start_new_session=True, pass_fds=(namespace.fileno(),))
+            start_ns = monotonic_ns()
+            _write(directory / "spawned.json", {"pid": child.pid, "start_ns": start_ns})
         while not namespace_path(directory, child.pid, live=True) and child.poll() is None:
             if monotonic_ns() >= journal["deadline_ns"] or (directory / "stop.json").exists():
                 child.kill()

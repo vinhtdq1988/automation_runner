@@ -1,6 +1,7 @@
 """Kiểm tra tài liệu Spec Kit và biên nhận cấp đầu vào đã duyệt."""
 
 from dataclasses import asdict
+from hashlib import sha256
 import re
 import unicodedata
 
@@ -58,6 +59,11 @@ def specification(inputs: GateInput, timeout: float) -> GateResult:
     actual = {item.path for item in inputs.snapshot.manifest}
     if actual != set(inputs.expected_outputs):
         return GateResult("fail", ("Đặc tả sai đường dẫn hoặc thiếu đầu ra",))
+    if inputs.input_kind == "spec_import":
+        source = inputs.snapshot.source
+        if (source.get("kind") != "spec_import" or source.get("source_commit") != inputs.task["base_commit"]
+                or sha256(inputs.snapshot.read(inputs.expected_outputs[0])).hexdigest() != source.get("source_digest")):
+            return GateResult("unverified", ("Snapshot nhập không khớp nguồn đã chốt",))
     try:
         text = inputs.snapshot.read(inputs.expected_outputs[0]).decode("utf-8")
     except UnicodeError:

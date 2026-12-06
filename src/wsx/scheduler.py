@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 from time import monotonic, sleep
@@ -19,8 +20,8 @@ from wsx.config import (
 from wsx.handoff import HandoffReason, write_handoff
 from wsx.limits import BudgetStop, UsageLedger
 from wsx.recovery import Recovery
-from wsx.run_lock import RunBusy, dispatcher_lock, run_lock
-from wsx.state import StateConflict, StateStore
+from wsx.run_lock import RunBusy, dispatcher_lock, run_control_lock, run_lock
+from wsx.state import StateConflict, StateStore, StopRequested
 from wsx.supervisor import SupervisorUnverified
 
 
@@ -31,7 +32,8 @@ def settings(store: StateStore) -> dict:
     return result
 
 
-def accept(store: StateStore, runner, task_path: Path, request_id: str, approval: dict) -> dict:
+def accept(store: StateStore, runner, task_path: Path, request_id: str, approval: dict, *,
+           connection: sqlite3.Connection | None = None) -> dict:
     request_id = str(UUID(request_id))
     task = runner.task
     name = " ".join(task.task_id.split()) or " ".join(task_path.stem.split()) or "Lượt"
@@ -49,7 +51,7 @@ def accept(store: StateStore, runner, task_path: Path, request_id: str, approval
         request_id, task, runner.workflow, choose_run_id=choose, display_name=name,
         mode="sample" if task.execution_profile == "fixture" else "real",
         approval=approval, common_dir=git_common_dir(Path(task.repo)),
-        allowed_invocations=runner.allowed_invocations, gate_versions=runner.gate_versions,
+        allowed_invocations=runner.allowed_invocations, gate_versions=runner.gate_versions, connection=connection,
     )
 
 
@@ -89,6 +91,8 @@ def effective_task(store: StateStore, request: dict, *, provision: bool = False)
         entries = _git(repo, "worktree", "list", "--porcelain", "-z").split("\0")
         if any(entry.startswith("worktree ") and Path(entry[9:]) == path for entry in entries):
             raise StateConflict("Git còn đăng ký worktree dở dang của lượt")
+        with run_control_lock(store.path.parent, run_id, timeout=5):
+            store.require_running(run_id)
         _git(repo, *options, "worktree", "add", "--detach", "--", str(path), source.base_commit)
     task = derive_effective_task(source, state_dir=store.path.parent, worktree_root=root,
                                  expected_path=path, common_dir=common, activating=pending)
@@ -126,12 +130,47 @@ def _handoff(store: StateStore, run_id: str, error: Exception) -> None:
 def run_worker(store: StateStore, request: dict, build: Callable):
     run_id = request["run_id"]
     with run_lock(store.path.parent, run_id):
+        control = store.read_run_control(run_id)
+        if control and control["stop_state"] == "paused":
+            return
         try:
+            if control and control["stop_state"] == "stop_requested" and _pause_before_checkout(store, request):
+                return
             runner = build(request, provision=True)
+        except StopRequested:
+            try:
+                if not _pause_before_checkout(store, request):
+                    raise StateConflict("Cần đối chiếu lại ý định cấp worktree khi dừng")
+            except (OSError, ValueError, StateConflict, KeyError) as exc:
+                _handoff(store, run_id, exc)
+            return
         except (OSError, ValueError, StateConflict, KeyError) as exc:
             _handoff(store, run_id, exc)
             return
         runner.run_admitted(run_id)
+
+
+def _pause_before_checkout(store: StateStore, request: dict) -> bool:
+    run_id = request["run_id"]
+    allocation = store.read_worktree_allocation(run_id)
+    if allocation is None or allocation["state"] != "pending":
+        return False
+    path = Path(allocation["expected_path"])
+    if os.path.lexists(path):
+        return False
+    entries = _git(Path(allocation["repo"]), "worktree", "list", "--porcelain", "-z").split("\0")
+    if any(entry.startswith("worktree ") and Path(entry[9:]) == path for entry in entries):
+        raise StateConflict("Git còn đăng ký worktree dở dang của lượt đang dừng")
+    view = store.read_run(run_id)
+    if any(event["kind"] not in ("run_created", "run_paused") for event in store.history(run_id)):
+        return False
+    store.pause_run(run_id, view["sequence"], {
+        "run_id": run_id, "checkpoint_version": 1, "step_id": view["checkpoint"]["step_id"],
+        "source_step_id": None, "operation_refs": [], "review_refs": [], "evidence_ids": [],
+        "usage": {"retries_used": 0, "active_seconds_used": 0, "cost_microunits_used": 0,
+                  "currency": view["task"]["limits"]["currency"]}, "active_time_boundary": None,
+    })
+    return True
 
 
 def _reconcile_startup(store: StateStore, requests: dict, build: Callable, legacy: Callable) -> None:
@@ -139,6 +178,9 @@ def _reconcile_startup(store: StateStore, requests: dict, build: Callable, legac
     known = dict.fromkeys((*requests, *sorted(held)))
     for run_id in known:
         request = requests.get(run_id)
+        control = store.read_run_control(run_id)
+        if control and control["stop_state"]:
+            continue
         allocation = store.read_worktree_allocation(run_id) if request else None
         if run_id not in held and (allocation is None or
                                    not os.path.lexists(allocation["expected_path"])):
@@ -178,7 +220,12 @@ def _eligible(store: StateStore, workers: dict) -> list[dict]:
             checkpoint = json.loads(row["checkpoint"])
             if checkpoint["state"] in ("completed", "rejected", "handed_off"):
                 continue
-            if row["state"] != "active" and checkpoint["attempt_id"] is None:
+            control = store._run_control(conn, run_id)
+            if control and control["stop_state"]:
+                if control["stop_state"] == "stop_requested" and run_id not in workers:
+                    eligible.append(dict(row))
+                continue
+            if row["state"] == "waiting_for_slot" or (row["state"] != "active" and checkpoint["attempt_id"] is None):
                 if full:
                     store._set_slot_wait(conn, run_id, True)
                     continue
@@ -187,6 +234,16 @@ def _eligible(store: StateStore, workers: dict) -> list[dict]:
                 launching = True
             if run_id not in workers:
                 eligible.append(dict(row))
+        if store._table_exists(conn, "run_controls"):
+            for row in conn.execute(
+                "SELECT runs.run_id, events.checkpoint FROM run_controls JOIN runs USING(run_id) "
+                "JOIN events USING(run_id, sequence) LEFT JOIN run_requests USING(run_id) "
+                "WHERE run_requests.run_id IS NULL AND run_controls.stop_state IS NOT 'paused'",
+            ):
+                if row["run_id"] not in workers and json.loads(row["checkpoint"])["state"] not in (
+                    "completed", "rejected", "handed_off",
+                ):
+                    eligible.append(dict(row))
     return eligible
 
 

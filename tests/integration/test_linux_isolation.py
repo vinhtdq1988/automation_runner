@@ -32,6 +32,38 @@ def test_supervisor_reports_cost_only_with_verified_provider_evidence(tmp_path):
     transport = CodexSupervisor(store, task, "demo", profile, lambda *_: report)
     raw = json.dumps(request).encode()
     assert json.loads(transport(raw, 5))["cost"] == {"mode": "unverified"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Cần Linux để kiểm tra quyền ghi riêng")
+@pytest.mark.parametrize("private", [True, False])
+def test_document_revision_requires_private_runner_write(tmp_path, private):
+    from tests.fixtures.wsx_demo import create_demo, load_runner
+    from wsx.linux_profile import publish_documents
+    from wsx.state import StateStore
+
+    demo = tmp_path / "demo"
+    task_file = create_demo(demo)
+    store = StateStore(demo / "state")
+    runner = load_runner(store, task_file, "revision")
+    run_id = store.create_run(runner.task, runner.workflow, run_id="revision",
+                              allowed_invocations=runner.allowed_invocations, gate_versions=runner.gate_versions)
+    root = demo / "worktrees" / run_id
+    root.mkdir(mode=0o700)
+    name = f"{runner.task.feature_dir}/spec.md"
+    publish_documents(store, root, run_id, "specify", "original", {name: b"original"})
+    target = root / name
+    inode = target.stat().st_ino
+    if not private:
+        target.parent.chmod(0o770)
+        with pytest.raises(IsolationUnavailable, match="quyền ghi riêng"):
+            publish_documents(store, root, run_id, "specify", "revision", {name: b"revised"}, permit_revision=True)
+        assert target.read_bytes() == b"original" and target.stat().st_ino == inode
+        assert all(item["outcome"] != "published" for item in store.read_publication(run_id, "revision"))
+    else:
+        result = publish_documents(store, root, run_id, "specify", "revision", {name: b"revised"},
+                                   permit_revision=True)
+        assert result["outcome"] == "published" and result["entries"][0]["previous"]["inode"] == inode
+        assert target.read_bytes() == b"revised" and target.stat().st_ino != inode
     report["evidence"] = "biên nhận kiểm soát chi phí"
     response = json.loads(transport(raw, 5))
     assert response["cost"]["mode"] == "metered"

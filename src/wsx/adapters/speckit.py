@@ -8,7 +8,7 @@ import re
 import yaml
 from yaml.constructor import ConstructorError
 
-from wsx.adapters.base import PermissionPolicy, ResolvedWorkflow, Step
+from wsx.adapters.base import PermissionPolicy, PlanningPolicy, ResolvedWorkflow, Step
 from wsx.config import ConfigError, TaskConfig, relative_path, required_text
 
 
@@ -21,6 +21,13 @@ STAGES = {
 }
 ORDER = tuple(step_id for steps in STAGES.values() for step_id in steps)
 PLAN_FILES = ("plan.md", "research.md", "data-model.md", "quickstart.md")
+PLANNING_POLICY = PlanningPolicy("specify", ("specify", "plan", "tasks"), {
+    "speckit-specify": ("Đúng đường dẫn và nội dung UTF-8.",
+                        "Có mục kịch bản, yêu cầu và tiêu chí thành công."),
+    "speckit-plan": ("Đủ bộ tài liệu kế hoạch và giữ nguyên đặc tả đã duyệt.",),
+    "speckit-tasks": ("Có danh sách công việc và giữ nguyên các đầu vào đã duyệt.",),
+    "speckit-implement": ("Đầu ra và kiểm thử đáp ứng gate triển khai đã cấu hình.",),
+})
 
 
 class UniqueLoader(yaml.SafeLoader):
@@ -42,6 +49,7 @@ def _mapping(value: object, keys: set[str], field: str) -> dict:
 
 @dataclass(frozen=True)
 class SpeckitAdapter:
+    planning = PLANNING_POLICY
     workflow_path: Path
     contracts: tuple[str, ...] = ()
     gate_version: str = "1"
@@ -119,6 +127,6 @@ class SpeckitAdapter:
                             approved_inputs=approved_inputs.get(step_id, ()))
             steps.append(step)
         result = ResolvedWorkflow("speckit", metadata["version"], sha256(content).hexdigest(),
-                                  task.digest, tuple(steps))
+                                  task.digest, tuple(steps), planning=self.planning)
         result.validate(task, invocations.values(), {f"speckit-{s}": (self.gate_version,) for s in AGENTS})
         return result

@@ -16,6 +16,7 @@ class HandoffReason(StrEnum):
     RETRY_LIMIT = "retry_limit"
     REPEATED_FAILURE = "repeated_failure"
     UNSAFE_TO_RETRY = "unsafe_to_retry"
+    DESTINATION_CONFLICT = "destination_conflict"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,13 +62,16 @@ def write_handoff(
     verified_results: tuple[VerifiedResult, ...] = (),
     evidence_ids: tuple[str, ...] = (),
     supplemental_requirements: tuple[str, ...] = (),
+    path: str | None = None,
 ) -> dict:
     explanation = required_text(explanation, "lý do bàn giao")
     reason = HandoffReason(reason)
     for item in (*open_items, *rerun_risks, *supplemental_requirements):
         required_text(item, "mục bàn giao")
-    can_resume = reason is HandoffReason.MISSING_EVIDENCE
-    if can_resume and not supplemental_requirements:
+    can_submit_evidence = reason is HandoffReason.MISSING_EVIDENCE or (
+        reason in (HandoffReason.TIME_LIMIT, HandoffReason.COST_LIMIT) and bool(supplemental_requirements)
+    )
+    if can_submit_evidence and not supplemental_requirements:
         raise ValueError("Bàn giao do thiếu bằng chứng phải chỉ rõ nội dung cần bổ sung")
     view = store.read_run(run_id)
     if view["sequence"] != expected_sequence:
@@ -116,9 +120,11 @@ def write_handoff(
         "supplemental_requirements": list(supplemental_requirements),
         "resume_request": (
             {"action": "resume-evidence", "target_id": handoff_id, "owner_id": owner}
-            if can_resume else None
+            if can_submit_evidence else None
         ),
     }
+    if path is not None:
+        details["path"] = path
     sequence = store.record(run_id, expected_sequence, replace(checkpoint, state="handed_off"),
                             "handoff", details=details, evidence_ids=tuple(references))
     return {**details, "sequence": sequence, "evidence_ids": sorted(set(references))}

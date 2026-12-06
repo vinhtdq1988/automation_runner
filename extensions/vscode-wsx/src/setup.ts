@@ -1,9 +1,9 @@
-import { mkdir, readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
-import { Connection, execute, probeNavigation } from './protocol';
+import { Connection, execute, pathKey, probeNavigation, readWsx, VerifiedContext, WsxCommandError } from './protocol';
 
 export function hostId(): string {
     return JSON.stringify([process.platform, hostname(), vscode.env.remoteName ?? 'cục bộ']);
@@ -37,8 +37,41 @@ export async function checkConnection(connection: Connection): Promise<Connectio
             await execute(tool, [...args], connection.workspace).catch(() => { throw new Error(detail); });
         }
     }
-    return probeNavigation(connection)
+    const probed = await probeNavigation(connection)
         .catch(() => { throw new Error('Không gọi được wsx. Kiểm tra lại đường dẫn đã chọn.'); });
+    return bindContext(probed);
+}
+
+async function bindContext(connection: Connection): Promise<Connection> {
+    const { context: saved, ...unbound } = connection;
+    if (!connection.verifyContext) { return unbound; }
+    const [workspace, stateDir] = await Promise.all([realpath(connection.workspace), realpath(connection.stateDir)]);
+    const mode = connection.mode === 'mẫu' ? 'sample' : 'real';
+    const host = JSON.stringify([process.platform, hostname().toLowerCase()]);
+    const matches = (identity: VerifiedContext) => identity.execution_host === host && identity.mode === mode &&
+        typeof identity.workspace === 'string' && typeof identity.state_dir === 'string' &&
+        pathKey(identity.workspace) === pathKey(workspace) && pathKey(identity.state_dir) === pathKey(stateDir);
+    const args = saved && matches(saved) ? ['--context', saved.context_id] : [];
+    let result: (VerifiedContext & { schema_version: number }) | undefined;
+    try {
+        result = await readWsx<typeof result>(connection, 'context', '--workspace', workspace, '--mode', mode, ...args);
+    } catch (error) {
+        if (error instanceof WsxCommandError && error.kind === 'response' &&
+            ['migration_required', 'context_unverified', 'context_mismatch'].some(code => code === error.response?.error)) {
+            // Các thao tác 005 vẫn dùng kết nối đã chọn khi chưa thể xác minh ngữ cảnh 006.
+            return unbound;
+        }
+        throw error;
+    }
+    if (result?.schema_version !== 2 || typeof result.context_id !== 'string' || !result.context_id ||
+        typeof result.repo !== 'string' || !isAbsolute(result.repo) || !matches(result)) {
+        throw new Error('Ngữ cảnh wsx trả về khác kết nối đã chọn.');
+    }
+    const inside = relative(pathKey(result.repo), pathKey(workspace));
+    if (isAbsolute(inside) || inside === '..' || inside.startsWith(`..${sep}`)) {
+        throw new Error('Workspace nằm ngoài repo wsx đã xác minh.');
+    }
+    return { ...unbound, context: result };
 }
 
 export async function configure(storage: string): Promise<Connection | undefined> {
@@ -103,7 +136,8 @@ export async function prepareDemo(connection: Connection): Promise<{ connection:
     const root = join(connection.stateDir, randomUUID());
     await execute(connection.python, ['-X', 'utf8', '-m', 'tests.fixtures.wsx_demo', '--root', root, '--scenario', 'happy-path'],
         connection.checkout, 30000);
-    return { connection: { ...connection, stateDir: join(root, 'state') }, task: join(root, 'task.json') };
+    const selected = await bindContext({ ...connection, stateDir: join(root, 'state') });
+    return { connection: selected, task: join(root, 'task.json') };
 }
 
 async function loadTaskProfile(task: string, connection: Connection) {

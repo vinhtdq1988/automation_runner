@@ -1,7 +1,7 @@
 """Kho checkpoint và lịch sử lượt trên SQLite cục bộ."""
 
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
@@ -9,16 +9,28 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from wsx.adapters.base import ResolvedWorkflow
-from wsx.config import TaskConfig, canonical_json, git_common_dir, integer, required_text, validate_worktree_root
-from wsx.run_lock import DispatcherLease
+from wsx.config import (
+    TaskConfig, canonical_json, config_digest, git_common_dir, integer, required_text, validate_worktree_root,
+)
+from wsx.run_lock import DispatcherLease, RunBusy, dispatcher_lock, run_control_lock, run_lock
 from wsx.supervisor import Operation
 
 
 class StateConflict(RuntimeError):
     """Trạng thái lưu đã thay đổi hoặc tham chiếu chưa có căn cứ."""
+
+
+class StopRequested(StateConflict):
+    """Lượt đang dừng hoặc đã dừng tại checkpoint."""
+
+
+class StateCommandError(StateConflict):
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
 
 
 class RetryLimit(StateConflict):
@@ -145,7 +157,7 @@ CREATE TABLE IF NOT EXISTS review_requests (
 );
 """
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _SCHEDULER_SCHEMA = """
 CREATE TABLE scheduler_settings (
     id INTEGER PRIMARY KEY CHECK (id=1),
@@ -195,35 +207,300 @@ CREATE TABLE session_slots (
 CREATE INDEX held_session_slots ON session_slots(run_id) WHERE released_at IS NULL;
 """
 
+_CONTEXT_SCHEMA = """
+CREATE TABLE contexts (
+    context_id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    execution_host TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('sample', 'real')),
+    state_dir TEXT NOT NULL,
+    UNIQUE (workspace, repo, execution_host, mode, state_dir)
+);
+"""
+
+_WRITE_REQUEST_SCHEMA = """
+CREATE TABLE write_requests (
+    request_id TEXT PRIMARY KEY,
+    context_id TEXT NOT NULL REFERENCES contexts(context_id),
+    run_id TEXT REFERENCES runs(run_id),
+    action TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    expected_revision INTEGER CHECK (expected_revision >= 0),
+    outcome TEXT NOT NULL
+);
+"""
+
+_RUN_CONTROL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS run_controls (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+    stop_state TEXT CHECK (stop_state IN ('stop_requested', 'paused')),
+    stop_request_id TEXT NOT NULL,
+    pause_checkpoint TEXT
+)
+"""
+
 
 class StateStore:
-    def __init__(self, directory: Path, *, read_only: bool = False):
+    def __init__(self, directory: Path, *, read_only: bool = False, _migrating: bool = False):
         directory = Path(directory).resolve()
         self.path = directory / "state.sqlite3"
-        self._read_only = read_only
-        if read_only:
+        self._connection_mode = "ro" if read_only else "rw" if _migrating else "rwc"
+        if read_only or _migrating:
             return
         directory.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            version = self._writable_version(conn)
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
             if mode != "delete":
                 mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
             if mode != "delete":
                 raise StateConflict("Không thể bật SQLite rollback journal")
-            if self._schema_version(conn) == _SCHEMA_VERSION:
+            if version == _SCHEMA_VERSION:
                 return
         with self._transaction() as conn:
-            version = self._schema_version(conn)
-            if version == 0:
-                legacy = conn.execute("SELECT 1 FROM sqlite_master WHERE name='runs'").fetchone() is not None
-                # executescript tự commit. Thực thi từng câu để giữ nguyên giao dịch migration.
-                for statement in (_SCHEMA + _SCHEDULER_SCHEMA).split(";"):
-                    if statement.strip():
-                        conn.execute(statement)
-                conn.execute("INSERT INTO scheduler_settings (id, state_dir, legacy_writer) VALUES (1, ?, ?)",
-                             (str(directory), int(legacy)))
-                self._backfill_navigation(conn)
-                conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            if self._writable_version(conn) == 0:
+                self._upgrade_schema(conn, 0, legacy=False)
+
+    def _writable_version(self, conn: sqlite3.Connection) -> int:
+        version = self._schema_version(conn)
+        if version == 1 or (version == 0 and conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()):
+            raise StateCommandError("migration_required", "Chạy migrate-state sau khi đã dừng writer cũ")
+        return version
+
+    def _upgrade_schema(self, conn: sqlite3.Connection, version: int, *, legacy: bool) -> None:
+        if version == 0:
+            # executescript tự commit, nên chạy từng câu trong cùng giao dịch.
+            for statement in (_SCHEMA + _SCHEDULER_SCHEMA).split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            conn.execute("INSERT INTO scheduler_settings (id, state_dir, legacy_writer) VALUES (1, ?, ?)",
+                         (str(self.path.parent), int(legacy)))
+        else:
+            self._scheduler_settings(conn)
+            conn.execute("UPDATE scheduler_settings SET dispatcher_heartbeat_at=NULL WHERE id=1")
+        conn.execute(_CONTEXT_SCHEMA)
+        conn.execute(_WRITE_REQUEST_SCHEMA)
+        conn.execute(_RUN_CONTROL_SCHEMA)
+        conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+
+    @classmethod
+    def migrate(cls, directory: Path, *, legacy_writers_stopped: bool) -> dict:
+        if legacy_writers_stopped is not True:
+            raise StateCommandError("legacy_writers_not_confirmed", "Cần xác nhận đã dừng mọi writer cũ của kho")
+        store = cls(directory, _migrating=True)
+        if not store.path.is_file():
+            raise StateCommandError("migration_failed", "Không tìm thấy tệp kho trạng thái")
+        try:
+            with dispatcher_lock(store.path.parent), ExitStack() as workers, store._transaction() as conn:
+                version = store._schema_version(conn)
+                if version != _SCHEMA_VERSION:
+                    for row in conn.execute("SELECT run_id FROM runs ORDER BY run_id"):
+                        workers.enter_context(run_lock(store.path.parent, row["run_id"]))
+                    open_operation = conn.execute("SELECT 1 FROM operations WHERE is_open=1 LIMIT 1").fetchone()
+                    if open_operation or (version == 1 and store._held_slots(conn)):
+                        raise StateCommandError(
+                            "migration_reconciliation_required",
+                            "Cần đối chiếu phiên, gate và slot bằng runner cũ trước khi nâng cấp",
+                        )
+                    store._upgrade_schema(conn, version, legacy=True)
+        except RunBusy as exc:
+            raise StateCommandError("state_busy", "Dispatcher hoặc worker đang giữ khóa kho") from exc
+        except sqlite3.Error as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise StateCommandError("state_busy", "SQLite đang có giao dịch giữ kho") from exc
+            raise StateCommandError("migration_failed", str(exc)) from exc
+        except StateCommandError:
+            raise
+        except (OSError, StateConflict) as exc:
+            raise StateCommandError("migration_failed", str(exc)) from exc
+        return {"schema_version": 2, "state_dir": str(store.path.parent),
+                "previous_store_schema_version": version, "store_schema_version": _SCHEMA_VERSION}
+
+    def bind_context(self, workspace: Path, repo: Path, execution_host: str, mode: str, *,
+                     expected_id: str | None = None) -> dict:
+        identity = (str(workspace), str(repo), execution_host, mode, str(self.path.parent))
+        with self._transaction() as conn:
+            self._scheduler_settings(conn)
+            row = conn.execute(
+                "SELECT * FROM contexts WHERE workspace=? AND repo=? AND execution_host=? AND mode=? AND state_dir=?",
+                identity,
+            ).fetchone()
+            if expected_id is not None and (row is None or row["context_id"] != expected_id):
+                raise StateCommandError("context_mismatch", "Mã ngữ cảnh khác workspace, host, chế độ hoặc kho đang dùng")
+            if row is not None:
+                return dict(row)
+            return dict(conn.execute(
+                "INSERT INTO contexts (context_id, workspace, repo, execution_host, mode, state_dir) "
+                "VALUES (?, ?, ?, ?, ?, ?) RETURNING *", (uuid4().hex, *identity),
+            ).fetchone())
+
+    def apply_write_request(
+        self, request_id: str, context_id: str, action: str, payload: dict, *,
+        apply: Callable[[sqlite3.Connection], dict],
+        run_id: str | None = None,
+        expected_revision: int | None = None,
+        read_revision: Callable[[sqlite3.Connection], int] | None = None,
+        stale_outcome: Callable[[int], dict] | None = None,
+    ) -> tuple[dict, bool]:
+        """Ghi thay đổi và kết quả cùng giao dịch. Giá trị bool cho biết phản hồi phát lại."""
+        try:
+            request_id = str(UUID(required_text(request_id, "request_id")))
+        except ValueError as exc:
+            raise StateCommandError("invalid_request_id", "request_id phải là UUID hợp lệ") from exc
+        required_text(action, "action")
+        if (expected_revision is None) != (read_revision is None):
+            raise ValueError("Cần cung cấp cả phiên bản yêu cầu và cách đọc phiên bản hiện hành")
+        if expected_revision is not None:
+            integer(expected_revision, "expected_revision")
+        input_digest = config_digest({"run_id": run_id, "payload": payload})
+        identity = (context_id, action, input_digest, expected_revision)
+
+        with self._transaction() as conn:
+            previous = conn.execute(
+                "SELECT outcome, (context_id=? AND action=? AND input_digest=? AND expected_revision IS ?) AS matches "
+                "FROM write_requests WHERE request_id=?", (*identity, request_id),
+            ).fetchone()
+            if previous is not None:
+                if not previous["matches"]:
+                    raise StateCommandError("request_id_conflict", "Mã yêu cầu đã dùng với đầu vào khác")
+                return json.loads(previous["outcome"]), True
+            if conn.execute("SELECT 1 FROM run_requests WHERE request_id=?", (request_id,)).fetchone():
+                raise StateCommandError("request_id_conflict", "Mã yêu cầu đã dùng với đầu vào khác")
+            if conn.execute("SELECT 1 FROM contexts WHERE context_id=? AND state_dir=?",
+                            (context_id, str(self.path.parent))).fetchone() is None:
+                raise StateCommandError("context_mismatch", "Mã ngữ cảnh không thuộc kho đang dùng")
+
+            current = integer(read_revision(conn), "revision") if read_revision is not None else None
+            if current is None or current == expected_revision:
+                outcome = apply(conn)
+            elif stale_outcome is not None:
+                outcome = stale_outcome(current)
+            else:
+                outcome = {"error": "stale_revision", "detail": "Phiên bản yêu cầu đã lỗi thời",
+                           "observation_revision": current}
+            bound_run = outcome.get("run_id", run_id)
+            if run_id is not None and bound_run != run_id:
+                raise StateConflict("Biên nhận trả về khác mã lượt của yêu cầu")
+            encoded = canonical_json(outcome)
+            conn.execute(
+                "INSERT INTO write_requests "
+                "(request_id, context_id, action, input_digest, expected_revision, run_id, outcome) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)", (request_id, *identity, bound_run, encoded),
+            )
+            return json.loads(encoded), False
+
+    def _run_control(self, conn: sqlite3.Connection, run_id: str) -> dict | None:
+        if not self._table_exists(conn, "run_controls"):
+            return None
+        row = conn.execute("SELECT * FROM run_controls WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return {**row, "pause_checkpoint": json.loads(row["pause_checkpoint"]) if row["pause_checkpoint"] else None}
+
+    def read_run_control(self, run_id: str) -> dict | None:
+        with self._transaction(write=False) as conn:
+            return self._run_control(conn, run_id)
+
+    def _require_running(self, conn: sqlite3.Connection, run_id: str) -> None:
+        control = self._run_control(conn, run_id)
+        if control and control["stop_state"]:
+            raise StopRequested(run_id)
+
+    def require_running(self, run_id: str) -> None:
+        with self._transaction(write=False) as conn:
+            self._require_running(conn, run_id)
+
+    def pause_run(self, run_id: str, sequence: int, document: dict) -> None:
+        with self._transaction() as conn:
+            control = self._run_control(conn, run_id)
+            if not control or control["stop_state"] != "stop_requested":
+                raise StateConflict("Lượt không còn yêu cầu dừng")
+            if conn.execute("SELECT 1 FROM session_slots WHERE run_id=? AND released_at IS NULL",
+                            (run_id,)).fetchone():
+                raise StateConflict("Lượt còn slot phiên chưa được đối chiếu")
+            checkpoint = self._checkpoint(self._current(conn, run_id))
+            self._advance(conn, run_id, sequence, checkpoint, "run_paused", document,
+                          tuple(document["evidence_ids"]))
+            conn.execute("UPDATE run_controls SET stop_state='paused', pause_checkpoint=? WHERE run_id=?",
+                         (canonical_json(document), run_id))
+
+    def release_unopened_slot(self, operation: Operation, receipt: dict) -> None:
+        with self._transaction() as conn:
+            stored = self._operation(conn, operation.operation_id)
+            control = self._run_control(conn, operation.run_id)
+            latest = conn.execute(
+                "SELECT response FROM receipts WHERE operation_id=? ORDER BY ordinal DESC LIMIT 1",
+                (operation.operation_id,),
+            ).fetchone()
+            if (not control or control["stop_state"] != "stop_requested" or stored["kind"] != "session"
+                    or stored["run_id"] != operation.run_id or stored["job_id"] is not None
+                    or receipt["state"] != "not_started" or latest is None
+                    or latest["response"] != canonical_json(receipt)):
+                raise StateConflict("Chưa xác minh ý định chưa từng mở để trả slot")
+            self._release_slot(conn, operation.operation_id, operation.run_id, "paused_unopened",
+                               tuple(receipt["evidence_ids"]))
+
+    def request_run_control(self, run_id: str, context_id: str, action: str,
+                            request_id: str, expected_revision: int) -> dict:
+        from wsx.progress import read_progress
+
+        if action not in ("stop", "continue"):
+            raise ValueError("Hành động điều khiển không hợp lệ")
+        request_id = str(UUID(required_text(request_id, "request_id")))
+        observed = {}
+
+        def observation(conn):
+            link = self._run_catalog_context(conn, run_id)
+            if not link or link["context_id"] != context_id:
+                raise StateCommandError("context_mismatch", "Lượt chưa được xác minh trong ngữ cảnh này")
+            progress = read_progress(self, run_id, _connection=conn)
+            control = self._run_control(conn, run_id)
+            state = (control and control["stop_state"]) or progress["state"]
+            return {"state": state, "observation_revision": progress["observation_revision"]}
+
+        def read_revision(conn):
+            observed.update(observation(conn))
+            return observed["observation_revision"]
+
+        def outcome(result, reason=None):
+            return {"schema_version": 2, "context_id": context_id, "run_id": run_id,
+                    "request_id": request_id, "request_outcome": result, "reason": reason, **observed}
+
+        def apply(conn):
+            state = observed["state"]
+            if state in ("completed", "rejected", "handed_off"):
+                return outcome("already_terminal")
+            if action == "continue":
+                if state != "paused":
+                    return outcome("blocked", "stop_in_progress" if state == "stop_requested" else "not_paused")
+                conn.execute("UPDATE run_controls SET stop_state=NULL, pause_checkpoint=NULL WHERE run_id=?", (run_id,))
+            else:
+                if state in ("paused", "stop_requested"):
+                    return outcome("blocked", "stop_in_progress" if state == "stop_requested" else "already_paused")
+                conn.execute(_RUN_CONTROL_SCHEMA)
+                conn.execute(
+                    "INSERT INTO run_controls VALUES (?, 'stop_requested', ?, NULL) "
+                    "ON CONFLICT(run_id) DO UPDATE SET stop_state=excluded.stop_state, "
+                    "stop_request_id=excluded.stop_request_id, pause_checkpoint=NULL", (run_id, request_id),
+                )
+            self._bump_observation(conn, run_id)
+            observed.update(observation(conn))
+            return outcome("accepted")
+
+        with run_control_lock(self.path.parent, run_id, timeout=5):
+            receipt, replayed = self.apply_write_request(
+                request_id, context_id, action, {}, run_id=run_id, expected_revision=expected_revision,
+                read_revision=read_revision, stale_outcome=lambda _: outcome("stale_revision", "stale_revision"),
+                apply=apply,
+            )
+        if replayed:
+            try:
+                with self._transaction(write=False) as conn:
+                    receipt["current_observation"] = observation(conn)
+            except (StateCommandError, sqlite3.Error, KeyError):
+                receipt["current_observation"] = None
+        return receipt
 
     @staticmethod
     def _backfill_navigation(conn: sqlite3.Connection) -> None:
@@ -238,7 +515,7 @@ class StateStore:
     @staticmethod
     def _schema_version(conn: sqlite3.Connection) -> int:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, _SCHEMA_VERSION):
+        if version not in (0, 1, _SCHEMA_VERSION):
             raise StateConflict(f"Phiên bản schema SQLite chưa hỗ trợ: {version}")
         return version
 
@@ -321,10 +598,28 @@ class StateStore:
     @staticmethod
     def _hold_slot(conn: sqlite3.Connection, operation: Operation) -> None:
         conn.execute(
-            "INSERT INTO session_slots (operation_id, run_id, step_id, attempt_id, reserved_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO session_slots (operation_id, run_id, step_id, attempt_id, reserved_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(operation_id) DO UPDATE SET "
+            "reserved_at=excluded.reserved_at, released_at=NULL, release_reason=NULL "
+            "WHERE session_slots.release_reason='paused_unopened'",
             (operation.operation_id, operation.run_id, operation.step_id, operation.attempt_id,
              datetime.now(UTC).isoformat()),
         )
+
+    def reacquire_session_slot(self, operation: Operation) -> None:
+        with self._transaction() as conn:
+            self._require_running(conn, operation.run_id)
+            slot = conn.execute("SELECT release_reason FROM session_slots WHERE operation_id=?",
+                                (operation.operation_id,)).fetchone()
+            if not slot or slot["release_reason"] != "paused_unopened":
+                return
+            settings = self._scheduler_settings(conn)
+            if self._held_slots(conn) < settings["max_sessions"]:
+                self._hold_slot(conn, operation)
+                self._set_slot_wait(conn, operation.run_id, False)
+                return
+            self._set_slot_wait(conn, operation.run_id, True)
+        raise SessionCapacity("max_sessions")
 
     def read_held_slots(self, run_id: str | None = None) -> list[dict]:
         with self._transaction(write=False) as conn:
@@ -337,12 +632,12 @@ class StateStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        database = f"{self.path.as_uri()}?mode=ro" if self._read_only else self.path
-        conn = sqlite3.connect(database, uri=self._read_only, timeout=5, autocommit=True)
+        database = f"{self.path.as_uri()}?mode={self._connection_mode}"
+        conn = sqlite3.connect(database, uri=True, timeout=5, autocommit=True)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
-            if not self._read_only:
+            if self._connection_mode != "ro":
                 conn.execute("PRAGMA synchronous=EXTRA")
             yield conn
         finally:
@@ -392,7 +687,7 @@ class StateStore:
                    choose_run_id: Callable[[Callable[[str], bool]], str],
                    mode: str, display_name: str, approval: dict, common_dir: Path,
                    allowed_invocations: Collection[tuple[str, ...]],
-                   gate_versions: Mapping[str, Collection[str]]) -> dict:
+                   gate_versions: Mapping[str, Collection[str]], connection: sqlite3.Connection | None = None) -> dict:
         """Ghi lượt, yêu cầu và ý định Git trước mọi tác động ngoài SQLite."""
         required_text(request_id, "request_id")
         required_text(display_name, "display_name")
@@ -405,7 +700,9 @@ class StateStore:
         source_task = canonical_json(task.to_dict())
         if git_common_dir(Path(task.repo)) != Path(common_dir):
             raise StateConflict("Git common-dir không khớp repo nguồn")
-        with self._transaction() as conn:
+        with (self._transaction() if connection is None else nullcontext(connection)) as conn:
+            if conn.execute("SELECT 1 FROM write_requests WHERE request_id=?", (request_id,)).fetchone():
+                raise StateConflict("Mã yêu cầu khởi chạy đã được dùng với đầu vào khác")
             previous = conn.execute(
                 "SELECT run_requests.*, run_navigation.mode, run_navigation.display_name, workflows.declaration "
                 "FROM run_requests JOIN run_navigation USING(run_id) JOIN workflows USING(run_id) WHERE request_id=?",
@@ -459,6 +756,68 @@ class StateStore:
         with self._transaction(write=False) as conn:
             return [{**row, "source_task": json.loads(row["source_task"]), "approval": json.loads(row["approval"])}
                     for row in conn.execute("SELECT * FROM run_requests ORDER BY accepted_order")]
+
+    def read_run_plan(self, run_id: str) -> dict | None:
+        with self._transaction(write=False) as conn:
+            if not self._table_exists(conn, "execution_plans"):
+                return None
+            row = conn.execute(
+                "SELECT p.declaration FROM catalog_run_links l JOIN execution_plans p USING(plan_id) "
+                "WHERE l.run_id=?", (run_id,),
+            ).fetchone()
+            return json.loads(row["declaration"]) if row else None
+
+    @staticmethod
+    def _table_exists(conn, name: str) -> bool:
+        return conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    def read_publication(self, run_id: str, operation_id: str | None = None) -> list[dict]:
+        with self._transaction(write=False) as conn:
+            if not self._table_exists(conn, "document_publications"):
+                return []
+            return [json.loads(row["document"]) for row in conn.execute(
+                "SELECT document FROM document_publications WHERE run_id=? AND (? IS NULL OR operation_id=?) "
+                "ORDER BY rowid", (run_id, operation_id, operation_id),
+            )]
+
+    def save_publication(self, document: dict) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS document_publications ("
+                "operation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), document TEXT NOT NULL)",
+            )
+            conn.execute(
+                "INSERT INTO document_publications VALUES (?, ?, ?) "
+                "ON CONFLICT(operation_id) DO UPDATE SET document=excluded.document WHERE run_id=excluded.run_id",
+                (document["operation_id"], document["run_id"], canonical_json(document)),
+            )
+
+    def reserve_import_gate(self, operation: Operation, sequence: int, request: dict, evidence_ids: tuple[str, ...]) -> dict:
+        with self._transaction() as conn:
+            checkpoint, step = self._intent_context(conn, operation.run_id, sequence, operation.step_id)
+            if checkpoint.state != "ready" or checkpoint.attempt_id is not None:
+                raise StateConflict("Gate nhập spec phải bắt đầu trước lần thử AI")
+            conn.execute("CREATE TABLE IF NOT EXISTS spec_imports ("
+                         "run_id TEXT PRIMARY KEY REFERENCES runs(run_id), operation_id TEXT UNIQUE, document TEXT)")
+            record = {
+                **asdict(operation), "kind": "gate", "is_open": True, "gate_execution_id": uuid4().hex,
+                "request": {**request, "gate_id": step["gate_id"], "gate_version": step["gate_version"],
+                            "input_kind": "spec_import"}, "receipts": [],
+            }
+            conn.execute("INSERT INTO spec_imports VALUES (?, ?, ?)",
+                         (operation.run_id, operation.operation_id, canonical_json(record)))
+            self._advance(conn, operation.run_id, sequence, replace(checkpoint, state="gate_pending"),
+                          "gate_intent", {**asdict(operation), "attempt_id": None,
+                                          "gate_execution_id": record["gate_execution_id"],
+                                          "input_kind": "spec_import"}, evidence_ids)
+            return record
+
+    def read_import_gate(self, run_id: str) -> dict | None:
+        with self._transaction(write=False) as conn:
+            if not self._table_exists(conn, "spec_imports"):
+                return None
+            row = conn.execute("SELECT document FROM spec_imports WHERE run_id=?", (run_id,)).fetchone()
+            return json.loads(row["document"]) if row else None
 
     def read_worktree_allocation(self, run_id: str) -> dict | None:
         with self._transaction(write=False) as conn:
@@ -530,6 +889,78 @@ class StateStore:
         return dict(row)
 
     @staticmethod
+    def _run_catalog_context(conn, run_id: str) -> sqlite3.Row | None:
+        if not StateStore._table_exists(conn, "catalog_run_links"):
+            return None
+        return conn.execute("SELECT s.context_id, l.plan_id FROM catalog_run_links l JOIN catalog_specs s USING(spec_id) "
+                            "WHERE l.run_id=?", (run_id,)).fetchone()
+
+    def read_loop_evidence(self, context: dict, run_id: str, evidence_id: str, *,
+                           gate_id: str | None, attempt_id: str | None) -> dict:
+        limit = 1024 * 1024
+        context_id = context["context_id"]
+        with self._transaction(write=False) as conn:
+            task = json.loads(self._current(conn, run_id)["task"])
+            link = self._run_catalog_context(conn, run_id)
+            mode = "sample" if task["execution_profile"] == "fixture" else "real"
+            legacy_workspace = None
+            if link is None:
+                request = (conn.execute("SELECT source_task FROM run_requests WHERE run_id=?", (run_id,)).fetchone()
+                           if self._table_exists(conn, "run_requests") else None)
+                legacy_workspace = json.loads(request["source_task"])["worktree"] if request else task["worktree"]
+            if (task["repo"] != context["repo"] or mode != context["mode"] or
+                (link["context_id"] != context_id if link else Path(legacy_workspace) != Path(context["workspace"]))):
+                raise StateCommandError("context_mismatch", "Lượt không thuộc ngữ cảnh đã chọn")
+            kind = None
+            if gate_id is not None:
+                gates = conn.execute(
+                    "SELECT r.response FROM operations o JOIN receipts r USING(operation_id) "
+                    "WHERE o.run_id=? AND r.run_id=? AND o.kind='gate' AND o.gate_execution_id=?",
+                    (run_id, run_id, gate_id),
+                )
+                records = [json.loads(row["response"]) for row in gates]
+                if self._table_exists(conn, "spec_imports"):
+                    row = conn.execute("SELECT document FROM spec_imports WHERE run_id=?", (run_id,)).fetchone()
+                    if row:
+                        record = json.loads(row["document"])
+                        if record["gate_execution_id"] == gate_id:
+                            records.extend(record["receipts"])
+                for receipt in records:
+                    if evidence_id == receipt.get("log_evidence_id") and evidence_id in receipt["evidence_ids"]:
+                        kind = "gate_log"
+                    elif evidence_id == receipt.get("output_evidence_id"):
+                        kind = "gate_input"
+                    elif evidence_id == config_digest(receipt):
+                        kind = "gate_result"
+                    elif receipt.get("evidence_ids", [])[-1:] == [evidence_id]:
+                        kind = "gate_result"
+                    if kind:
+                        break
+            elif attempt_id is not None:
+                rows = conn.execute(
+                    "SELECT r.response FROM operations o JOIN receipts r USING(operation_id) "
+                    "WHERE o.run_id=? AND r.run_id=? AND o.kind='session' AND o.attempt_id=?",
+                    (run_id, run_id, attempt_id),
+                )
+                if any(json.loads(row["response"]).get("output_evidence_id") == evidence_id for row in rows):
+                    kind = "attempt_output"
+            if kind is None:
+                raise StateCommandError("evidence_unavailable", "Bằng chứng thiếu, sai quan hệ hoặc không được phép hiển thị")
+            row = conn.execute(
+                "SELECT sha256, length(content) AS size, CASE WHEN length(content)<=? THEN content END AS data "
+                "FROM evidence WHERE run_id=? AND evidence_id=? AND path IS NULL", (limit, run_id, evidence_id),
+            ).fetchone()
+            if row is None or row["data"] is None or sha256(row["data"]).hexdigest() != row["sha256"]:
+                raise StateCommandError("evidence_unavailable", "Bằng chứng vượt giới hạn, đã đổi hoặc không thể hiển thị")
+            try:
+                text = row["data"].decode("utf-8")
+            except UnicodeError as exc:
+                raise StateCommandError("evidence_unavailable", "Bằng chứng không đọc được dưới dạng UTF-8") from exc
+            return {"schema_version": 2, "run_id": run_id, "context_id": context_id, "evidence_id": evidence_id,
+                    "gate_execution_id": gate_id, "attempt_id": attempt_id, "kind": kind,
+                    "sha256": row["sha256"], "size_bytes": row["size"], "text": text}
+
+    @staticmethod
     def _append(conn: sqlite3.Connection, run_id: str, sequence: int, kind: str,
                 checkpoint: Checkpoint, details: dict, evidence_ids: tuple[str, ...]) -> None:
         conn.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)",
@@ -558,6 +989,8 @@ class StateStore:
         if current["sequence"] != expected_sequence:
             raise StateConflict(f"Checkpoint của {run_id} đã thay đổi")
         previous = json.loads(current["checkpoint"])
+        if kind in ("gate_dispatch", "retry_ready", "step_ready", "completed"):
+            self._require_running(conn, run_id)
         if any(getattr(checkpoint, field) < previous[field]
                for field in ("retries", "active_ns", "cost_microunits")):
             raise StateConflict("Bộ đếm đã xác minh không được giảm")
@@ -569,7 +1002,10 @@ class StateStore:
             conn.execute("UPDATE run_requests SET state=?, waiting_reason=NULL WHERE run_id=?",
                          (checkpoint.state, run_id))
             conn.execute("UPDATE run_navigation SET waiting_reason=NULL WHERE run_id=?", (run_id,))
-        self._bump_observation(conn, run_id)
+            if self._table_exists(conn, "run_controls"):
+                conn.execute("UPDATE run_controls SET stop_state=NULL, pause_checkpoint=NULL WHERE run_id=?", (run_id,))
+        if kind not in ("active_usage", "cost_admission", "cost_usage", "session_liveness"):
+            self._bump_observation(conn, run_id)
         return sequence
 
     @staticmethod
@@ -637,7 +1073,7 @@ class StateStore:
                                (reason, run_id, reason)).rowcount
         conn.execute("UPDATE run_requests SET state=?, waiting_reason=? WHERE run_id=?",
                      ("waiting_for_slot" if waiting else "active", reason, run_id))
-        if waiting and changed:
+        if changed:
             self._bump_observation(conn, run_id)
 
     def reserve_gate(self, run_id: str, expected_sequence: int, attempt_id: str,
@@ -688,6 +1124,7 @@ class StateStore:
 
     def open_review(self, run_id: str, sequence: int, target: dict, evidence_ids: tuple[str, ...]) -> None:
         with self._transaction() as conn:
+            self._require_running(conn, run_id)
             checkpoint = self._checkpoint(self._current(conn, run_id))
             if checkpoint.state != "gate_pending" or self._current_review(conn, run_id):
                 raise StateConflict("Checkpoint không cho phép mở điểm duyệt")
@@ -697,6 +1134,7 @@ class StateStore:
 
     def _consume_review(self, conn: sqlite3.Connection, run_id: str, request: dict,
                         status: str, gate_execution_id: str | None = None) -> dict:
+        self._require_running(conn, run_id)
         target = self._current_review(conn, run_id)
         if (target is None or request["target_id"] != target["target_id"]
                 or request["version_digest"] != target["version_digest"]
@@ -742,6 +1180,7 @@ class StateStore:
 
     def _intent_context(self, conn: sqlite3.Connection, run_id: str, sequence: int,
                         step_id: str, *, review_revision: bool = False) -> tuple[Checkpoint, dict]:
+        self._require_running(conn, run_id)
         current = self._current(conn, run_id)
         if current["sequence"] != sequence:
             raise StateConflict(f"Checkpoint của {run_id} đã thay đổi")
@@ -773,6 +1212,10 @@ class StateStore:
 
     def read_operation(self, operation_id: str) -> dict:
         with self._transaction(write=False) as conn:
+            if self._table_exists(conn, "spec_imports"):
+                row = conn.execute("SELECT document FROM spec_imports WHERE operation_id=?", (operation_id,)).fetchone()
+                if row:
+                    return json.loads(row["document"])
             operation = dict(self._operation(conn, operation_id))
             operation["request"] = json.loads(operation["request"])
             operation["receipts"] = [
@@ -814,6 +1257,26 @@ class StateStore:
         ordinal = integer(response.get("sequence"), "sequence")
         encoded = canonical_json(response)
         with self._transaction() as conn:
+            imported = (conn.execute("SELECT document FROM spec_imports WHERE operation_id=?", (operation_id,)).fetchone()
+                        if self._table_exists(conn, "spec_imports") else None)
+            if imported:
+                record = json.loads(imported["document"])
+                if record["receipts"]:
+                    if canonical_json(record["receipts"][0]) != encoded:
+                        raise StateConflict("Biên nhận gate nhập spec đã thay đổi")
+                    return record["event_sequence"]
+                if any(response.get(key) != record[key] for key in ("run_id", "step_id", "attempt_id", "operation_id")):
+                    raise StateConflict("Biên nhận gate nhập spec sai định danh")
+                self._validate_gate_receipt({**record, "request": canonical_json(record["request"])}, response)
+                run_id = record["run_id"]
+                checkpoint = self._checkpoint(self._current(conn, run_id))
+                sequence = self._advance(conn, run_id, expected_sequence, checkpoint, "gate_receipt",
+                                         {"operation_id": operation_id, "receipt_id": receipt_id},
+                                         (*response["evidence_ids"], *evidence_ids))
+                record.update(is_open=False, receipts=[response], event_sequence=sequence)
+                conn.execute("UPDATE spec_imports SET document=? WHERE operation_id=?",
+                             (canonical_json(record), operation_id))
+                return sequence
             operation = self._operation(conn, operation_id)
             previous = conn.execute(
                 "SELECT * FROM receipts WHERE operation_id=? AND receipt_id=?", (operation_id, receipt_id),

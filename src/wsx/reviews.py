@@ -116,6 +116,9 @@ class ReviewInbox:
             return self._resume_target(conn, run_id)
 
     def _resume_target(self, conn, run_id: str) -> dict | None:
+        control = self.store._run_control(conn, run_id)
+        if control and control["stop_state"]:
+            return None
         if self.store._checkpoint(self.store._current(conn, run_id)).state != "handed_off":
             return None
         event = conn.execute("SELECT details FROM events WHERE run_id=? AND kind='handoff' "
@@ -152,6 +155,7 @@ class ReviewInbox:
             previous = self._existing(conn, request, data, signature, evidence)
             if previous is not None:
                 return previous
+            self.store._require_running(conn, run_id)
             target = (self._resume_target(conn, run_id) if request["action"] == "resume-evidence"
                       else self.store._current_review(conn, run_id))
             match_target(request, target)

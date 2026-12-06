@@ -1,7 +1,7 @@
 """Khai báo bất biến giữa adapter và runner cho mỗi lượt."""
 
 from collections.abc import Collection, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import re
 from typing import Literal, Protocol
 
@@ -43,9 +43,48 @@ class ResolvedWorkflow:
     config_sha256: str
     steps: tuple[Step, ...]
     schema_version: int = 1
+    planning: "PlanningPolicy | None" = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {"adapter_id": self.adapter_id, "adapter_version": self.adapter_version,
+                "workflow_sha256": self.workflow_sha256, "config_sha256": self.config_sha256,
+                "steps": tuple(asdict(step) for step in self.steps), "schema_version": self.schema_version}
+
+    def preview(self, source_kind: str) -> tuple[dict, ...]:
+        policy = self.planning
+        if policy is None:
+            raise ConfigError("Adapter chưa khai báo chính sách xem trước")
+        result = []
+        for index, step in enumerate(self.steps):
+            next_step = self.steps[index + 1].step_id if index + 1 < len(self.steps) else None
+            branches = []
+            if step.role == "reviewer":
+                branches.extend((
+                    {"condition": "approved", "decision": "advance", "next_step_id": next_step},
+                    {"condition": "rejected", "decision": "rejected", "next_step_id": None},
+                ))
+                if step.review_source != policy.import_step or source_kind != "existing":
+                    branches.append({"condition": "revision_requested", "decision": "revise",
+                                     "next_step_id": step.step_id})
+            else:
+                decision = "complete" if next_step is None else "advance"
+                destination = self.steps[index + 1] if next_step else None
+                if destination and destination.role == "reviewer":
+                    decision = "await_review"
+                branches.append({"condition": "gate_passed", "decision": decision, "next_step_id": next_step})
+                if step.step_id != policy.import_step or source_kind != "existing":
+                    branches.append({"condition": "gate_failed_with_budget", "decision": "retry",
+                                     "next_step_id": step.step_id})
+                branches.append({"condition": "cannot_continue", "decision": "hand_off", "next_step_id": None})
+            result.append({
+                "step_id": step.step_id, "outputs": list(step.outputs),
+                "gate": {"id": step.gate_id, "version": step.gate_version,
+                         "criteria": list(policy.criteria[step.gate_id])} if step.gate_id else None,
+                "approval_required": step.role == "reviewer", "branches": branches,
+                "input_mode": "import" if step.step_id == policy.import_step and source_kind == "existing"
+                else "generate" if step.role == "agent" else "review",
+            })
+        return tuple(result)
 
     def validate(
         self,
@@ -136,6 +175,13 @@ def _validate_paths(paths: tuple[str, ...], field: str) -> None:
         relative_path(path, field)
     if len(set(paths)) != len(paths):
         raise ConfigError(f"{field} có đường dẫn trùng")
+
+
+@dataclass(frozen=True)
+class PlanningPolicy:
+    import_step: str
+    document_steps: tuple[str, ...]
+    criteria: Mapping[str, tuple[str, ...]]
 
 
 class Adapter(Protocol):

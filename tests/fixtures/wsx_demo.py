@@ -1,6 +1,7 @@
 """Fixture Spec Kit có thể chạy qua CLI trên Windows và Linux."""
 
 import argparse
+from dataclasses import replace
 from hashlib import sha256
 import json
 import os
@@ -20,6 +21,7 @@ from wsx.gates.execution import GateResult
 from wsx.gates.implementation import implementation
 from wsx.gates.tasks import tasks
 from wsx.recovery import RecoverableGateExecutor
+from wsx.run_lock import run_control_lock
 from wsx.runner import Runner
 from wsx.snapshots import load
 from wsx.state import StateStore
@@ -27,6 +29,9 @@ from wsx.supervisor import Supervisor
 
 
 FEATURE = "specs/demo"
+ALTERNATE_FEATURE = "specs/demo-alternate"
+SOURCE_SPEC = "specs/source/spec.md"
+LOOP_SCENARIOS = {"existing-spec", "destination-conflict", "retry-once", "stop-boundaries"}
 CONTRACT = "contracts/service.md"
 WORKFLOW = Path(__file__).resolve().parents[2] / ".specify" / "workflows" / "speckit" / "workflow.yml"
 SPEC = ("# Đặc tả\n\n## Kịch bản người dùng và nghiệm thu\n\n## Yêu cầu\n\n"
@@ -48,7 +53,7 @@ TASKS = """# Công việc
 
 def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    temporary = path.with_name(f".{uuid4().hex}.tmp")
     with temporary.open("wb") as stream:
         stream.write(canonical_json(data).encode("utf-8"))
         stream.flush()
@@ -61,6 +66,11 @@ def _git(root: Path, *args: str) -> str:
                           text=True).stdout.strip()
 
 
+def _profile(root: Path) -> TrustedProfile:
+    return TrustedProfile("fixture", "1", "speckit", "fixture", "fixture-minimal",
+                          {"demo-owner": root / "owner_key.pub"}, (("fixture-check",),))
+
+
 def create_demo(root: Path, scenario: str = "happy-path", *, session_seconds: int = 0) -> Path:
     integer(session_seconds, "session_seconds")
     root = root.resolve()
@@ -69,9 +79,18 @@ def create_demo(root: Path, scenario: str = "happy-path", *, session_seconds: in
     _git(worktree, "init")
     (worktree / "src").mkdir()
     (worktree / "src/example.txt").write_bytes(b"base\n")
+    if scenario in ("existing-spec", "destination-conflict"):
+        source = worktree / SOURCE_SPEC
+        source.parent.mkdir(parents=True)
+        source.write_bytes(SPEC.encode("utf-8"))
+    if scenario == "destination-conflict":
+        conflict = worktree / FEATURE / "plan.md"
+        conflict.parent.mkdir(parents=True)
+        conflict.write_bytes("# Kế hoạch có sẵn\n".encode("utf-8"))
     _git(worktree, "add", ".")
     _git(worktree, "-c", "user.name=WSX Fixture", "-c", "user.email=wsx@example.test",
          "-c", "commit.gpgsign=false", "commit", "-m", "Baseline")
+    base_commit = _git(worktree, "rev-parse", "HEAD")
     owner_key = root / "owner_key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(owner_key)],
                    check=True, capture_output=True)
@@ -79,20 +98,31 @@ def create_demo(root: Path, scenario: str = "happy-path", *, session_seconds: in
     state.mkdir()
     (root / "worktrees").mkdir(mode=0o700)
     shutil.copyfile(WORKFLOW, state / "workflow.yml")
-    _write_json(state / "demo-profile.json", {"schema_version": 1, "scenario": scenario,
-                                            "session_seconds": session_seconds,
-                                            "base_commit": _git(worktree, "rev-parse", "HEAD")})
-    _write_json(root / "task.json", {
-        "schema_version": 1, "task_id": "sample", "description": "Triển khai ví dụ",
-        "repo": "repo", "worktree": "repo", "base_commit": _git(worktree, "rev-parse", "HEAD"),
-        "owner": "demo-owner", "execution_profile": "fixture", "feature_dir": FEATURE,
-        "allowed_paths": {"specify": [f"{FEATURE}/spec.md"],
-                          "plan": [f"{FEATURE}/{name}" for name in
-                                   ("plan.md", "research.md", "data-model.md", "quickstart.md", CONTRACT)],
-                          "tasks": [f"{FEATURE}/tasks.md"], "implement": ["src"]},
-        "limits": {"max_retries": 0, "max_active_seconds": 300,
-                   "max_cost_microunits": 1000, "currency": "USD"},
-    })
+    variants = {"task.json": FEATURE}
+    if scenario == "destination-conflict":
+        variants["task-alternate.json"] = ALTERNATE_FEATURE
+    approved = {}
+    profile = _profile(root)
+    for filename, feature in variants.items():
+        path = root / filename
+        _write_json(path, {
+            "schema_version": 1, "task_id": "sample", "description": "Triển khai ví dụ",
+            "repo": "repo", "worktree": "repo", "base_commit": base_commit,
+            "owner": "demo-owner", "execution_profile": "fixture", "feature_dir": feature,
+            "allowed_paths": {"specify": [f"{feature}/spec.md"],
+                              "plan": [f"{feature}/{name}" for name in
+                                       ("plan.md", "research.md", "data-model.md", "quickstart.md", CONTRACT)],
+                              "tasks": [f"{feature}/tasks.md"], "implement": ["src"]},
+            "limits": {"max_retries": int(scenario == "retry-once"), "max_active_seconds": 300,
+                       "max_cost_microunits": 1000, "currency": "USD"},
+        })
+        if scenario in LOOP_SCENARIOS:
+            approved[feature] = load_task(path, {profile.profile_id: profile}).digest
+    profile_data = {"schema_version": 1, "scenario": scenario,
+                    "session_seconds": session_seconds, "base_commit": base_commit}
+    if approved:
+        profile_data["approved_tasks"] = approved
+    _write_json(state / "demo-profile.json", profile_data)
     return root / "task.json"
 
 
@@ -115,6 +145,22 @@ class Demo:
 
     def clock(self) -> int:
         return monotonic_ns() + self.control().get("clock_offset_ns", 0)
+
+    def wait_at(self, point: str, identity: dict, timeout: float) -> None:
+        if self.scenario != "stop-boundaries" or self.control().get("pause_at") != {
+            "point": point, "step": identity["step_id"],
+        }:
+            return
+        directory = self.directory / "sync" / identity["operation_id"]
+        release = directory / f"{point}.release"
+        deadline = monotonic_ns() + int(min(timeout, 30) * 1_000_000_000)
+        _write_json(directory / f"{point}.reached.json",
+                    {"identity": identity, "release_file": str(release)})
+        while monotonic_ns() < deadline:
+            if release.is_file():
+                return
+            sleep(0.02)
+        raise TimeoutError(f"Hết thời hạn chờ fixture tại {point}: {release}")
 
     def interrupt(self, point: str, identity: dict) -> None:
         wanted = self.control().get("interrupt")
@@ -201,6 +247,10 @@ class Demo:
             response.update(self.prepare(request))
         elif method in ("start", "observe", "stop"):
             if method == "start":
+                if not (self.directory / request["operation_id"] / "start.json").is_file():
+                    self.wait_at("session.before", {key: request[key] for key in (
+                        "run_id", "step_id", "attempt_id", "operation_id",
+                    )}, timeout)
                 self.interrupt("session.before", request)
             response.update(self.session(request))
             if method == "start":
@@ -223,7 +273,7 @@ class Demo:
             for entry in request["inputs"]["manifest"]:
                 (self.worktree / entry["path"]).write_bytes(b"changed after approval\n")
             if request["step_id"] == "tasks":
-                (self.worktree / FEATURE / "contracts/extra.md").write_bytes(b"not approved\n")
+                (self.worktree / self.task.feature_dir / "contracts/extra.md").write_bytes(b"not approved\n")
         view = self.directory / operation_id / "readonly"
         manifest = {}
         for snapshot_id in stored["approved_snapshot_refs"].values():
@@ -255,6 +305,8 @@ class Demo:
         if method == "observe" and not started.is_file():
             absent = {**identity, "state": "not_started", "sequence": 0, "receipt_id": f"absent-{operation_id}"}
             return {**absent, "evidence_ids": [self.evidence(absent)]}
+        if method == "observe":
+            self.wait_at("session.observe", identity, 15)
         running_sequence = 1
         running = directory / "running.json"
         if running.is_file():
@@ -275,6 +327,9 @@ class Demo:
                                sequence=ordinal, progress_sequence=ordinal)
                 _write_json(running, receipt)
                 return receipt
+        if self.control().get("unverified_stop") and method == "stop":
+            return {"state": "unverified", "job_id": f"job-{operation_id}",
+                    "receipt_id": f"{operation_id}-unverified", "sequence": running_sequence + 1}
         metering_sequence = self.control().get("interruption_cost_sequence", 2)
         metering_sequence = max(metering_sequence, running_sequence)
         sequence = {"start": 1, "observe": metering_sequence + 1, "stop": metering_sequence + 2}[method]
@@ -311,9 +366,12 @@ class Demo:
                 _write_json(directory / "reads.json", reads)
                 result.update(workspace_id=expected["workspace_id"], prepare_receipt_id=expected["receipt_id"],
                               inputs_sha256=expected["inputs_sha256"])
-            _write_json(directory / "request.json", payload)
-            _write_json(started, result)
+            with run_control_lock(self.store.path.parent, self.run_id, timeout=5):
+                self.store.require_running(self.run_id)
+                _write_json(directory / "request.json", payload)
+                _write_json(started, result)
         elif method == "observe":
+            self.wait_at("session.finish", identity, 15)
             finished = directory / "finish.json"
             manifest = self.outputs(identity)
             result["output_evidence_id"] = self.evidence(
@@ -328,21 +386,25 @@ class Demo:
 
     def outputs(self, operation: dict) -> list[dict]:
         step = operation["step_id"]
+        feature = self.task.feature_dir
         if step == "specify":
             spec = {"bad-spec": "# Thiếu mục\n", "english-spec": ENGLISH_SPEC}.get(self.scenario, SPEC)
-            files = {f"{FEATURE}/spec.md": spec}
+            files = {f"{feature}/spec.md": spec}
         elif step == "plan":
-            files = {f"{FEATURE}/{name}": "# Kế hoạch mẫu\n" for name in
+            if (self.scenario == "destination-conflict" and feature == FEATURE
+                    and (self.worktree / feature / "plan.md").exists()):
+                raise FileExistsError(f"Đích kế hoạch fixture đã có tệp: {feature}/plan.md")
+            files = {f"{feature}/{name}": "# Kế hoạch mẫu\n" for name in
                      ("plan.md", "research.md", "data-model.md", "quickstart.md", CONTRACT)}
             if self.scenario == "bad-plan":
-                del files[f"{FEATURE}/{CONTRACT}"]
+                del files[f"{feature}/{CONTRACT}"]
         elif step == "tasks":
             content = {
                 "bad-tasks": TASKS.replace("src/example.txt", "outside/example.txt"),
                 "bad-dependency": TASKS.replace('"T001": []', '"T001": ["T002"]'),
                 "unknown-dependency": TASKS.replace('"T002": ["T001"]', '"T002": ["T999"]'),
             }.get(self.scenario, TASKS)
-            files = {f"{FEATURE}/tasks.md": content}
+            files = {f"{feature}/tasks.md": content}
         else:
             files = {"src/example.txt": "implemented\n"}
         manifest = []
@@ -375,9 +437,14 @@ class Demo:
 
     def gate(self, function):
         def evaluate(inputs, timeout):
-            result = function(inputs, timeout)
             identity = self.store.history(self.run_id, kind="gate_intent")[-1]["details"]
+            self.wait_at("gate.worker", identity, timeout)
+            result = function(inputs, timeout)
             self.interrupt("gate.worker", identity)
+            if (self.scenario == "retry-once" and inputs.operation.step_id == "specify"
+                    and inputs.input_kind == "attempt_output"
+                    and self.store.read_run(self.run_id)["checkpoint"]["retries"] == 0):
+                return GateResult("fail", ("Gate đặc tả fixture trượt ở lần đầu",))
             if inputs.input_kind == "review_revision":
                 forced = self.control().get("revision_result")
                 if forced in ("unverified", "fail"):
@@ -402,9 +469,14 @@ class DemoGateExecutor(RecoverableGateExecutor):
 
 def _verify_demo_worktree(root: Path, profile_data: dict, task: TaskConfig, allocation: dict | None) -> None:
     repo = (root / "repo").resolve(strict=True)
-    if (Path(task.repo) != repo or task.base_commit != profile_data["base_commit"]
-            or task.feature_dir != FEATURE):
+    if Path(task.repo) != repo or task.base_commit != profile_data["base_commit"]:
         raise ConfigError("Hồ sơ fixture chỉ dùng repo và commit mẫu đã tạo")
+    approved = profile_data.get("approved_tasks")
+    if approved is None:
+        if task.feature_dir != FEATURE:
+            raise ConfigError("Thư mục đặc tả nằm ngoài cấu hình fixture")
+    elif approved.get(task.feature_dir) != replace(task, worktree=str(repo)).digest:
+        raise ConfigError("Tác vụ khác cấu hình chính xác được hồ sơ fixture cấp")
     worktree = Path(task.worktree)
     if allocation is None:
         if worktree != repo:
@@ -413,7 +485,8 @@ def _verify_demo_worktree(root: Path, profile_data: dict, task: TaskConfig, allo
           or worktree != Path(allocation["expected_path"])
           or task.digest != allocation["effective_sha256"]
           or task.base_commit != allocation["base_commit"] or task.repo != allocation["repo"]
-          or git_common_dir(repo) != Path(allocation["common_dir"])):
+          or git_common_dir(repo) != Path(allocation["common_dir"])
+          or (approved is not None and worktree != root / "worktrees" / allocation["run_id"])):
         raise ConfigError("Cấu hình hiệu lực không khớp cấp worktree của fixture")
     if worktree.resolve(strict=True) != worktree:
         raise ConfigError("Đường dẫn worktree của fixture đã thay đổi")
@@ -424,8 +497,7 @@ def load_runner(store: StateStore, task_path: Path | None, run_id: str, *,
                 effective_task: TaskConfig | None = None) -> Runner:
     root = store.path.parent.parent
     profile_data = json.loads((store.path.parent / "demo-profile.json").read_bytes())
-    profile = TrustedProfile("fixture", "1", "speckit", "fixture", "fixture-minimal",
-                             {"demo-owner": root / "owner_key.pub"}, (("fixture-check",),))
+    profile = _profile(root)
     allocation = None
     if effective_task is not None:
         if task_path is not None:
@@ -451,6 +523,9 @@ def load_runner(store: StateStore, task_path: Path | None, run_id: str, *,
     workflow = SpeckitAdapter(store.path.parent / "workflow.yml", contracts=(CONTRACT,)).resolve(task)
     gates = {("speckit-specify", "1"): demo.gate(specification), ("speckit-plan", "1"): demo.gate(plan),
              ("speckit-tasks", "1"): tasks, ("speckit-implement", "1"): implementation(demo.worker)}
+    if demo.scenario == "stop-boundaries":
+        for key in (("speckit-tasks", "1"), ("speckit-implement", "1")):
+            gates[key] = demo.gate(gates[key])
     runner = Runner(store, task, workflow, Supervisor(task, demo), gates,
                     clock=demo.clock, wait=sleep, poll_seconds=0.05)
     runner.gates = DemoGateExecutor(store, gates, demo)
@@ -494,7 +569,26 @@ def main() -> None:
     args = parser.parse_args()
     if args.session_seconds < 0:
         parser.error("--session-seconds phải không âm")
-    print(create_demo(args.root, args.scenario, session_seconds=args.session_seconds))
+    task = create_demo(args.root, args.scenario, session_seconds=args.session_seconds)
+    if args.scenario not in LOOP_SCENARIOS:
+        print(task)
+        return
+    root = task.parent
+    result = {"task": str(task), "repo": str(root / "repo"), "state_dir": str(root / "state")}
+    if args.scenario in ("existing-spec", "destination-conflict"):
+        result["source_path"] = SOURCE_SPEC
+    if args.scenario == "destination-conflict":
+        result["alternate_task"] = str(root / "task-alternate.json")
+        result["feature_dirs"] = [FEATURE, ALTERNATE_FEATURE]
+    if args.scenario == "stop-boundaries":
+        result["synchronization"] = {
+            "control_file": str(root / "state/fixture-control.json"),
+            "markers": str(root / "state/fixture/sync"),
+            "example_control": {"pause_at": {"point": "session.before", "step": "specify"}},
+            "points": ["session.before", "gate.worker"],
+            "release": "Đọc release_file trong marker *.reached.json và tạo tệp rỗng tại đường dẫn đó ngay khi marker xuất hiện.",
+        }
+    print(json.dumps(result, ensure_ascii=True))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,21 @@ export interface Connection {
     reviewSnapshot: boolean;
     progress?: boolean;
     enqueue?: boolean;
+    migrateState?: boolean;
+    verifyContext?: boolean;
+    executionPlan?: boolean;
+    loopProgress?: boolean;
+    runControl?: boolean;
+    context?: VerifiedContext;
+}
+
+export interface VerifiedContext {
+    context_id: string;
+    workspace: string;
+    repo: string;
+    execution_host: string;
+    mode: 'sample' | 'real';
+    state_dir: string;
 }
 
 export interface RunRef {
@@ -51,7 +66,7 @@ export interface Status {
 
 export interface Observation {
     status?: Status;
-    progress?: Progress;
+    progress?: Progress | LoopProgress;
     stages?: ProgressStage[];
     readAt?: Date;
     error?: string;
@@ -264,6 +279,202 @@ export function decodeProgress(value: unknown): Progress {
     return value as Progress;
 }
 
+export interface PlanStep {
+    step_id: string;
+    outputs: string[];
+    gate: { id: string; version: string; criteria: string[] } | null;
+    approval_required: boolean;
+    branches: { condition: string; decision: string; next_step_id: string | null }[];
+    input_mode?: 'import' | 'generate' | 'review';
+}
+
+export interface ExecutionPlan {
+    schema_version: 2;
+    context_id: string;
+    plan_id: string;
+    spec_id: string;
+    task_ref_id: string;
+    input_digest: string;
+    created_at: string;
+    confirmed_at: string | null;
+    state: 'draft' | 'confirmed' | 'outdated';
+    ready_to_run: boolean;
+    blockers: { code: string; detail: string; path: string | null }[];
+    source: { kind: 'existing' | 'planned'; path: string; commit: string | null; sha256: string | null };
+    destination: { feature_dir: string; paths: string[] };
+    steps: PlanStep[];
+    limits: Status['limits'];
+}
+
+export interface LoopDecision {
+    run_id: string;
+    step_id: string;
+    attempt_id: string | null;
+    gate_execution_id: string | null;
+    event_id: string;
+    result: string | null;
+    decision: string;
+    reason: string;
+    evidence_ids: string[];
+}
+
+export interface LoopProgress extends Omit<Progress, 'schema_version' | 'state'> {
+    schema_version: 2;
+    state: ProgressState | 'stop_requested' | 'paused';
+    context_id: string | null;
+    plan_id: string | null;
+    control: { stop_state: 'stop_requested' | 'paused' | null; stop_request_id: string | null;
+        reason: string | null; next_action: 'wait' | 'continue' | 'review' | 'resume_evidence' | null };
+    pause_checkpoint: Record<string, unknown> | null;
+    history_completeness: 'complete' | 'partial' | 'unknown';
+    decision_events: LoopDecision[];
+}
+
+export interface PlanAccepted extends Omit<Accepted, 'schema_version' | 'display_name'> {
+    schema_version: 2;
+    context_id: string;
+    plan_id: string;
+    display_name?: string;
+}
+
+export interface RunControlObservation {
+    state: LoopProgress['state'];
+    observation_revision: number;
+}
+
+export interface RunControlReceipt extends RunControlObservation {
+    schema_version: 2;
+    context_id: string;
+    run_id: string;
+    request_id: string;
+    request_outcome: 'accepted' | 'already_terminal' | 'stale_revision' | 'blocked';
+    reason: string | null;
+    current_observation?: RunControlObservation | null;
+}
+
+export interface LoopEvidence {
+    schema_version: 2;
+    context_id: string;
+    run_id: string;
+    gate_execution_id: string | null;
+    attempt_id: string | null;
+    evidence_id: string;
+    kind: string;
+    sha256: string;
+    size_bytes: number;
+    text: string;
+}
+
+function nullableId(value: unknown): boolean {
+    return value === null || identifier(value);
+}
+
+function digest(value: unknown): boolean {
+    return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+function nonnegative(value: unknown): boolean {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function decodePlanAccepted(value: unknown): PlanAccepted {
+    if (!object(value) || value.schema_version !== 2 || value.state !== 'accepted' ||
+        !['context_id', 'plan_id', 'run_id'].every(key => identifier(value[key])) ||
+        typeof value.state_dir !== 'string' || !isAbsolute(value.state_dir) ||
+        (value.display_name !== undefined && !identifier(value.display_name))) {
+        throw new Error('Biên nhận chạy theo kế hoạch không hợp lệ.');
+    }
+    return value as unknown as PlanAccepted;
+}
+
+function validControlObservation(value: unknown): value is RunControlObservation {
+    return object(value) && nonnegative(value.observation_revision) &&
+        (progressState(value.state) || value.state === 'paused' || value.state === 'stop_requested');
+}
+
+export function decodeRunControlReceipt(value: unknown): RunControlReceipt {
+    if (!object(value) || value.schema_version !== 2 ||
+        !['context_id', 'run_id', 'request_id'].every(key => identifier(value[key])) ||
+        !['accepted', 'already_terminal', 'stale_revision', 'blocked'].some(outcome => outcome === value.request_outcome) ||
+        !nullableId(value.reason) ||
+        ('current_observation' in value && value.current_observation !== null &&
+            !validControlObservation(value.current_observation)) || !validControlObservation(value)) {
+        throw new Error('Biên nhận điều khiển lượt không hợp lệ.');
+    }
+    return value as unknown as RunControlReceipt;
+}
+
+function validPlanStep(step: unknown): step is PlanStep {
+    return object(step) && identifier(step.step_id) && strings(step.outputs) &&
+        typeof step.approval_required === 'boolean' && (step.gate === null ||
+            (object(step.gate) && identifier(step.gate.id) && identifier(step.gate.version) && strings(step.gate.criteria))) &&
+        Array.isArray(step.branches) && step.branches.every(branch => object(branch) &&
+            identifier(branch.condition) && identifier(branch.decision) && nullableId(branch.next_step_id)) &&
+        [undefined, 'import', 'generate', 'review'].some(mode => mode === step.input_mode);
+}
+
+export function decodeExecutionPlan(value: unknown): ExecutionPlan {
+    if (!object(value) || value.schema_version !== 2 ||
+        !['context_id', 'plan_id', 'spec_id', 'task_ref_id', 'created_at'].every(key => identifier(value[key])) ||
+        !digest(value.input_digest) || !nullableId(value.confirmed_at) ||
+        !['draft', 'confirmed', 'outdated'].some(state => state === value.state) ||
+        typeof value.ready_to_run !== 'boolean' || !Array.isArray(value.blockers) ||
+        !value.blockers.every(blocker => object(blocker) && identifier(blocker.code) &&
+            identifier(blocker.detail) && nullableId(blocker.path)) ||
+        !object(value.source) || (value.source.kind !== 'planned' && value.source.kind !== 'existing') ||
+        !identifier(value.source.path) || !nullableId(value.source.commit) ||
+        !(value.source.sha256 === null || digest(value.source.sha256)) ||
+        !object(value.destination) || !identifier(value.destination.feature_dir) || !strings(value.destination.paths) ||
+        !Array.isArray(value.steps) || !value.steps.every(validPlanStep) || !object(value.limits) ||
+        !nonnegative(value.limits.max_retries) || !positiveOrdinal(value.limits.max_active_seconds) ||
+        !nonnegative(value.limits.max_cost_microunits) || !identifier(value.limits.currency)) {
+        throw new Error('Bản đọc kế hoạch thực thi không hợp lệ.');
+    }
+    return value as unknown as ExecutionPlan;
+}
+
+export function decodeLoopProgress(value: unknown): Progress | LoopProgress {
+    if (!object(value) || value.schema_version !== 2) { return decodeProgress(value); }
+    const control = value.control;
+    if (!nullableId(value.context_id) || !nullableId(value.plan_id) || !object(control) ||
+        ![null, 'stop_requested', 'paused'].some(state => state === control.stop_state) ||
+        !nullableId(control.stop_request_id) || !nullableId(control.reason) ||
+        ![null, 'wait', 'continue', 'review', 'resume_evidence'].some(action => action === control.next_action) ||
+        !(value.pause_checkpoint === null || (object(value.pause_checkpoint) &&
+            value.pause_checkpoint.run_id === value.run_id && positiveOrdinal(value.pause_checkpoint.checkpoint_version) &&
+            identifier(value.pause_checkpoint.step_id) && nullableId(value.pause_checkpoint.source_step_id) &&
+            strings(value.pause_checkpoint.operation_refs) && strings(value.pause_checkpoint.review_refs) &&
+            strings(value.pause_checkpoint.evidence_ids) && nullableId(value.pause_checkpoint.active_time_boundary) &&
+            object(value.pause_checkpoint.usage) && nonnegative(value.pause_checkpoint.usage.retries_used) &&
+            typeof value.pause_checkpoint.usage.active_seconds_used === 'number' &&
+            Number.isFinite(value.pause_checkpoint.usage.active_seconds_used) &&
+            value.pause_checkpoint.usage.active_seconds_used >= 0 &&
+            nonnegative(value.pause_checkpoint.usage.cost_microunits_used) &&
+            identifier(value.pause_checkpoint.usage.currency))) ||
+        !['complete', 'partial', 'unknown'].some(state => state === value.history_completeness) ||
+        !Array.isArray(value.decision_events) || !value.decision_events.every(event => object(event) &&
+            event.run_id === value.run_id && identifier(event.step_id) && identifier(event.event_id) &&
+            nullableId(event.attempt_id) && nullableId(event.gate_execution_id) && nullableId(event.result) &&
+            identifier(event.decision) && typeof event.reason === 'string' && strings(event.evidence_ids))) {
+        throw new Error('Lịch sử vòng lặp không hợp lệ.');
+    }
+    const stopped = value.state === 'paused' || value.state === 'stop_requested';
+    decodeProgress({ ...value, schema_version: 1, state: stopped ? 'unknown' : value.state });
+    return value as unknown as LoopProgress;
+}
+
+export function decodeEvidence(value: unknown): LoopEvidence {
+    if (!object(value) || value.schema_version !== 2 ||
+        !['context_id', 'run_id', 'evidence_id', 'kind'].every(key => identifier(value[key])) ||
+        !nullableId(value.gate_execution_id) || !nullableId(value.attempt_id) ||
+        (value.gate_execution_id === null && value.attempt_id === null) ||
+        !digest(value.sha256) || !nonnegative(value.size_bytes) ||
+        typeof value.text !== 'string' || Buffer.byteLength(value.text, 'utf8') !== value.size_bytes) {
+        throw new Error('Phản hồi bằng chứng không hợp lệ.');
+    }
+    return value as unknown as LoopEvidence;
+}
+
 export function pathKey(path: string): string {
     const value = normalize(path);
     return process.platform === 'win32' ? value.toLowerCase() : value;
@@ -292,20 +503,33 @@ export function wsxArgs(connection: Connection, ...args: string[]): string[] {
     return ['--state-dir', connection.stateDir, ...args];
 }
 
+export class WsxCommandError extends Error {
+    constructor(message: string, readonly kind: 'response' | 'no_response',
+        readonly exitCode?: number | string, readonly response?: Record<string, unknown>) {
+        super(message);
+        this.name = 'WsxCommandError';
+    }
+}
+
 export function execute(executable: string, args: string[], cwd: string, timeout = 8000): Promise<string> {
     return new Promise((resolve, reject) => {
         execFile(executable, args, { cwd, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
             (error, stdout) => {
                 if (error) {
-                    let detail = '';
-                    try {
-                        const result = JSON.parse(stdout);
-                        detail = typeof result.error === 'string' ? `: ${result.error}` : '';
-                    } catch {
-                        // Giữ mã lỗi khi chương trình không trả JSON.
+                    if (!error.killed && !error.signal && typeof error.code === 'number') {
+                        let result: unknown;
+                        try { result = JSON.parse(stdout); } catch { /* Không có phản hồi JSON hoàn chỉnh. */ }
+                        if (object(result)) {
+                            const reason = typeof result.error === 'string' ? `: ${result.error}` : '';
+                            const detail = typeof result.detail === 'string' ? ` (${result.detail})` : '';
+                            reject(new WsxCommandError(`Mã ${error.code}${reason}${detail}`,
+                                'response', error.code, result));
+                            return;
+                        }
                     }
-                    reject(new Error(error.killed ? `${args[2] ?? 'Kiểm tra'}: hết thời gian chờ` :
-                        `Mã ${error.code ?? 'không rõ'}${detail}`));
+                    const message = error.killed ? `${args[2] ?? 'Kiểm tra'}: hết thời gian chờ` :
+                        `Không nhận được phản hồi. Mã ${error.code ?? error.signal ?? 'không rõ'}`;
+                    reject(new WsxCommandError(message, 'no_response', error.code ?? undefined));
                 } else {
                     resolve(stdout);
                 }
@@ -314,11 +538,20 @@ export function execute(executable: string, args: string[], cwd: string, timeout
 }
 
 export async function readWsx<T>(connection: Connection, ...args: string[]): Promise<T> {
-    return JSON.parse(await execute(connection.executable, wsxArgs(connection, ...args), connection.workspace)) as T;
+    return readJson(connection, args) as Promise<T>;
 }
 
 export async function readObservation(connection: Connection, ...args: string[]): Promise<unknown> {
-    return JSON.parse(await execute(connection.executable, wsxArgs(connection, ...args), connection.workspace, 2000));
+    return readJson(connection, args, 2000);
+}
+
+async function readJson(connection: Connection, args: string[], timeout?: number): Promise<unknown> {
+    const raw = await execute(connection.executable, wsxArgs(connection, ...args), connection.workspace, timeout);
+    try {
+        return JSON.parse(raw) as unknown;
+    } catch {
+        throw new WsxCommandError('wsx trả phản hồi JSON không hoàn chỉnh.', 'no_response');
+    }
 }
 
 export async function probeNavigation(connection: Connection): Promise<Connection> {
@@ -326,5 +559,9 @@ export async function probeNavigation(connection: Connection): Promise<Connectio
     const commands = /\{([^{}]*\bstatus\b[^{}]*)\}/.exec(help)?.[1].split(',');
     if (!commands) { throw new Error('Không xác định được danh sách lệnh wsx.'); }
     return { ...connection, progress: commands.includes('progress'), enqueue: commands.includes('enqueue'),
+        migrateState: commands.includes('migrate-state'), verifyContext: commands.includes('context'),
+        executionPlan: commands.includes('execution-plan') && commands.includes('confirm-plan'),
+        loopProgress: commands.includes('progress') && commands.includes('evidence'),
+        runControl: commands.includes('stop') && commands.includes('continue'),
         reviewSnapshot: commands.includes('review-snapshot') };
 }

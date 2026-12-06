@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from threading import Event
@@ -14,9 +15,10 @@ from uuid import uuid4
 
 import pytest
 
-from tests.fixtures.wsx_demo import FEATURE, create_demo
-from wsx.cli import _managed_runner
+from tests.fixtures.wsx_demo import FEATURE, create_demo, load_runner
+from wsx.cli import _managed_runner, main
 from wsx.limits import UsageLedger
+from wsx.run_lock import dispatcher_lock, run_lock
 from wsx.scheduler import effective_task, run_worker
 from wsx.state import MaxSessionsBelowReserved, StateStore
 
@@ -82,9 +84,9 @@ def wait_for(read, timeout=30):
 
 
 @contextmanager
-def process(root, *args):
+def process(root, *args, stdout=subprocess.DEVNULL):
     with subprocess.Popen(command(root, *args), stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL) as child:
+                          stdout=stdout) as child:
         try:
             yield child
         finally:
@@ -114,6 +116,128 @@ def reject_review(root, run_id):
     subprocess.run(["ssh-keygen", "-Y", "sign", "-n", "wsx-control", "-f", str(root / "owner_key"),
                     str(request)], check=True, capture_output=True)
     cli(root, "submit", "--request", request, "--signature", request.with_suffix(".json.sig"))
+
+
+def legacy_schema(store, version):
+    with sqlite3.connect(store.path, autocommit=False) as conn:
+        conn.execute("DROP TABLE write_requests")
+        conn.execute("DROP TABLE contexts")
+        if version == 0:
+            for table in ("session_slots", "worktree_allocations", "run_requests",
+                          "run_navigation", "scheduler_settings"):
+                conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"PRAGMA user_version={version}")
+
+
+def schema_version(store):
+    with store._connect() as conn:
+        return store._schema_version(conn)
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_migration_preserves_legacy_history_and_v1_commands(tmp_path, version):
+    root = tmp_path / "demo"
+    task = create_demo(root)
+    store = StateStore(root / "state")
+    assert schema_version(store) == 2
+    if version == 1:
+        configure(root, 1)
+    run_id = "historical"
+
+    def current_target():
+        try:
+            return store.current_review(run_id)
+        except KeyError:
+            return None
+
+    with process(root, "start", "--task", task, "--run-id", run_id) as worker:
+        target = wait_for(current_target)
+        reject_review(root, run_id)
+        assert worker.wait(timeout=40) == 3
+    request_id = uuid4()
+    accepted = enqueue(root, request_id) if version == 1 else None
+    legacy_schema(store, version)
+    progress = cli(root, "progress", "--run", run_id)
+    snapshot_args = ("review-snapshot", "--run", run_id, "--target", target["target_id"],
+                     "--version", target["version_digest"], "--historical")
+    snapshot = cli(root, *snapshot_args)
+    with store._connect() as conn:
+        receipts = list(conn.execute("SELECT * FROM receipts ORDER BY rowid"))
+        slots = list(conn.execute("SELECT * FROM session_slots ORDER BY rowid")) if version == 1 else []
+    history = store.history(run_id)
+
+    assert cli(root, "migrate-state", "--legacy-writers-stopped") == {
+        "schema_version": 2, "state_dir": str(store.path.parent),
+        "previous_store_schema_version": version, "store_schema_version": 2,
+    }
+    assert cli(root, "migrate-state", "--legacy-writers-stopped")["previous_store_schema_version"] == 2
+    assert schema_version(store) == 2
+    assert cli(root, "progress", "--run", run_id) == progress
+    assert cli(root, *snapshot_args) == snapshot
+    assert store.history(run_id) == history
+    with store._connect() as conn:
+        assert list(conn.execute("SELECT * FROM receipts ORDER BY rowid")) == receipts
+        assert list(conn.execute("SELECT * FROM session_slots ORDER BY rowid")) == slots
+    if accepted is None:
+        cli(root, "configure-scheduler", "--max-sessions", 1,
+            "--worktree-root", root / "worktrees", "--legacy-writers-stopped")
+        accepted = enqueue(root, request_id)
+    assert accepted["schema_version"] == 1
+    assert enqueue(root, request_id) == accepted
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_migration_rejects_missing_confirmation_and_rolls_back(tmp_path, monkeypatch, capsys, version):
+    root = tmp_path / "demo"
+    create_demo(root)
+    store = StateStore(root / "state")
+    legacy_schema(store, version)
+    baseline = store.path.read_bytes()
+    assert cli(root, "migrate-state", code=2)["error"] == "legacy_writers_not_confirmed"
+    for args in (("configure-scheduler", "--max-sessions", 1, "--worktree-root", root / "worktrees"),
+                 ("dispatch",), ("enqueue", "--task", root / "task.json", "--request-id", uuid4())):
+        assert cli(root, *args, code=2)["error"] == "migration_required"
+    assert store.path.read_bytes() == baseline
+
+    upgrade = StateStore._upgrade_schema
+
+    def interrupted(self, connection, previous, *, legacy):
+        upgrade(self, connection, previous, legacy=legacy)
+        raise sqlite3.OperationalError("Ngắt thử giao dịch nâng cấp")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StateStore, "_upgrade_schema", interrupted)
+        assert main(command(root, "migrate-state", "--legacy-writers-stopped")[3:]) == 2
+        assert json.loads(capsys.readouterr().out)["error"] == "migration_failed"
+    assert schema_version(store) == version
+    assert store.path.read_bytes() == baseline
+    assert cli(root, "migrate-state", "--legacy-writers-stopped")["previous_store_schema_version"] == version
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_migration_checks_dispatcher_worker_and_unverified_session(tmp_path, version):
+    root = tmp_path / "demo"
+    task = create_demo(root)
+    store = StateStore(root / "state")
+    run_id = "unverified"
+    runner = load_runner(store, task, run_id)
+    store.create_run(runner.task, runner.workflow, run_id=run_id,
+                     allowed_invocations=runner.allowed_invocations, gate_versions=runner.gate_versions)
+    if version == 1:
+        configure(root, 1)
+    view = store.read_run(run_id)
+    store.reserve_session(run_id, view["sequence"], "specify", {})
+    legacy_schema(store, version)
+    baseline = store.path.read_bytes()
+
+    args = ("migrate-state", "--legacy-writers-stopped")
+    with dispatcher_lock(store.path.parent):
+        assert cli(root, *args, code=2)["error"] == "state_busy"
+    with run_lock(store.path.parent, run_id):
+        assert cli(root, *args, code=2)["error"] == "state_busy"
+    assert cli(root, *args, code=2)["error"] == "migration_reconciliation_required"
+    assert schema_version(store) == version
+    assert store.path.read_bytes() == baseline
 
 
 def test_dispatch_moves_second_run_without_clients(queue):

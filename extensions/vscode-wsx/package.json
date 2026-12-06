@@ -55,8 +55,16 @@
     "views": {
       "wsx": [
         {
+          "id": "wsx.settings",
+          "name": "Cài đặt"
+        },
+        {
           "id": "wsx.runs",
-          "name": "Lượt wsx"
+          "name": "Vận hành"
+        },
+        {
+          "id": "wsx.history",
+          "name": "Lịch sử vận hành"
         }
       ]
     },
@@ -64,6 +72,11 @@
       {
         "command": "wsx.setup",
         "title": "Thiết lập wsx",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.reconfigure",
+        "title": "Đổi thiết lập wsx",
         "category": "wsx"
       },
       {
@@ -92,8 +105,23 @@
         "category": "wsx"
       },
       {
+        "command": "wsx.catalogAction",
+        "title": "Làm mới danh mục spec và tác vụ",
+        "category": "wsx"
+      },
+      {
         "command": "wsx.resume",
         "title": "Tiếp tục lượt",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.stop",
+        "title": "Dừng lượt đã chọn",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.continue",
+        "title": "Tiếp tục lượt đã dừng",
         "category": "wsx"
       },
       {

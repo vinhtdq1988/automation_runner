@@ -7,6 +7,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import sys
+from time import monotonic, sleep
 
 from wsx.config import git_common_dir, required_text
 
@@ -42,6 +43,15 @@ def run_lock(state_directory: Path, run_id: str) -> Iterator[None]:
 
 
 @contextmanager
+def run_control_lock(state_directory: Path, run_id: str, *, timeout: float = 0) -> Iterator[None]:
+    """Tuần tự hóa yêu cầu dừng với thao tác bắt đầu công việc."""
+    run_id = required_text(run_id, "run_id")
+    directory = Path(state_directory).resolve() / "locks" / "control"
+    with _file_lock(directory, run_id, run_id, timeout=timeout):
+        yield
+
+
+@contextmanager
 def dispatcher_lock(state_directory: Path) -> Iterator[DispatcherLease]:
     directory = Path(state_directory).resolve()
     with _file_lock(directory / "locks" / "dispatcher", "dispatcher", str(directory)):
@@ -61,22 +71,28 @@ def worktree_lock(worktree: Path) -> Iterator[None]:
 
 
 @contextmanager
-def _file_lock(directory: Path, identity: str, label: str) -> Iterator[None]:
+def _file_lock(directory: Path, identity: str, label: str, *, timeout: float = 0) -> Iterator[None]:
     if sys.platform not in {"win32", "linux"}:
         raise OSError(f"Nền tảng chưa hỗ trợ khóa lượt: {sys.platform}")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = directory / f"{sha256(identity.encode('utf-8')).hexdigest()}.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    deadline = monotonic() + timeout
     try:
-        try:
-            if sys.platform == "win32":
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                raise RunBusy(label) from exc
-            raise
+        while True:
+            try:
+                if sys.platform == "win32":
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise RunBusy(label) from exc
+                sleep(min(0.01, remaining))
         yield
     finally:
         os.close(fd)

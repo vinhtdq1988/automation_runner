@@ -1,10 +1,12 @@
 """Bản đọc tiến trình nhất quán cho bảng wsx."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 
 from wsx.adapters.speckit import STAGES
+from wsx.config import canonical_json
 from wsx.reviews import ReviewInbox, match_target, parse_request
 from wsx.state import StateStore
 
@@ -19,6 +21,93 @@ def _has_decision(conn, run_id: str, target: dict) -> bool:
             continue
         return True
     return False
+
+
+def _import_gate(conn, run_id: str) -> dict | None:
+    if StateStore._table_exists(conn, "spec_imports"):
+        row = conn.execute("SELECT document FROM spec_imports WHERE run_id=?", (run_id,)).fetchone()
+        if row:
+            return json.loads(row["document"])
+    return None
+
+
+def _read_decisions(conn, run_id: str, current_sequence: int) -> tuple[list[dict], str]:
+    transitions = {
+        "retry_ready": ("retry", "Gate chưa đạt và còn ngân sách thử lại"),
+        "review_opened": ("await_review", "Đã mở bản duyệt"),
+        "step_ready": ("advance", "Gate đã đạt"),
+        "completed": ("complete", "Đã hoàn tất workflow"),
+        "handoff": ("hand_off", "Lượt cần người phụ trách xử lý"),
+    }
+    events = []
+    gates = {}
+    intents = {}
+    latest = None
+    complete = True
+    last_sequence = -1
+    imported = _import_gate(conn, run_id)
+    for row in conn.execute("SELECT * FROM events WHERE run_id=? ORDER BY sequence", (run_id,)):
+        sequence, kind = row["sequence"], row["kind"]
+        complete &= sequence == last_sequence + 1 and (sequence != 0 or kind == "run_created")
+        last_sequence = sequence
+        details = json.loads(row["details"])
+        at = json.loads(row["checkpoint"])
+        gate = None
+        attempt = at["attempt_id"]
+        step = at["step_id"]
+        if kind == "gate_intent":
+            intents[details["operation_id"]] = details
+            if details["input_kind"] != "review_revision":
+                continue
+            decision, reason = "recheck_review", "Kiểm tra bản sửa có chữ ký"
+            gate = {**details, "conclusion": None}
+        elif kind == "gate_receipt":
+            intent = intents.get(details["operation_id"])
+            record = (imported["receipts"][0] if imported and imported["receipts"]
+                      and imported["operation_id"] == details["operation_id"] else None)
+            if record is None:
+                saved = conn.execute("SELECT response FROM receipts WHERE run_id=? AND operation_id=? AND receipt_id=?",
+                                     (run_id, details["operation_id"], details["receipt_id"])).fetchone()
+                record = json.loads(saved["response"]) if saved else None
+            if intent is None or record is None:
+                complete = False
+                continue
+            latest = {**record, "attempt_id": intent.get("attempt_id"), "event_sequence": sequence}
+            gates[sha256(canonical_json(record).encode("utf-8")).hexdigest()] = latest
+            continue
+        elif kind == "review_decision":
+            decision = details.get("action")
+            if decision not in ("approve", "reject"):
+                complete = False
+                continue
+            reason = "Đã duyệt phiên bản" if decision == "approve" else "Đã từ chối phiên bản"
+            step = details["step_id"]
+            gate = gates.get(details.get("gate_evidence_id"))
+        elif kind in transitions:
+            decision, reason = transitions[kind]
+            gate = gates.get(details.get("gate_evidence_id"))
+            if gate is None and kind in ("retry_ready", "handoff") and latest and latest["step_id"] == step:
+                gate = latest
+            if kind == "retry_ready":
+                reason = details.get("diagnostic") or reason
+            elif kind == "handoff":
+                reason = details.get("explanation") or reason
+            if kind in ("step_ready", "completed") and gate is None:
+                complete = False
+        else:
+            continue
+        evidence = set(StateStore._evidence_ids(conn, run_id, sequence))
+        if gate:
+            attempt = gate["attempt_id"]
+            step = gate["step_id"] if kind in ("step_ready", "completed", "retry_ready") else step
+            if "event_sequence" in gate:
+                evidence.update(StateStore._evidence_ids(conn, run_id, gate["event_sequence"]))
+        events.append({"run_id": run_id, "step_id": step, "attempt_id": attempt,
+                       "gate_execution_id": gate["gate_execution_id"] if gate else None, "event_id": str(sequence),
+                       "result": gate.get("conclusion") if gate else None, "decision": decision,
+                       "reason": reason, "evidence_ids": sorted(evidence)})
+    completeness = "complete" if complete and last_sequence == current_sequence else "partial" if events else "unknown"
+    return events, completeness
 
 
 def _read_attempts(conn, run_id: str, checkpoint: dict) -> tuple[dict, dict]:
@@ -80,6 +169,9 @@ def _read_attempts(conn, run_id: str, checkpoint: dict) -> tuple[dict, dict]:
             "review_step_id": step if input_kind == "review_revision" else None,
             "input_kind": input_kind, "conclusion": receipt.get("conclusion"), "evidence_ids": evidence,
         })
+    if imported := _import_gate(conn, run_id):
+        for reference in imported.get("receipts", []):
+            gate_by_evidence[sha256(canonical_json(reference).encode("utf-8")).hexdigest()] = imported["gate_execution_id"]
     return attempts, gate_by_evidence
 
 
@@ -146,7 +238,8 @@ def _read_reviews(conn, run_id: str, current: dict | None, gate_by_evidence: dic
             "validity": validity, "decision": decision,
             "gate_execution_id": gate_by_evidence.get(target.get("gate_evidence_id")),
             "can_open_snapshot": (
-                bool(target.get("attempt_id")) and isinstance(target.get("paths"), list)
+                (bool(target.get("attempt_id")) or target.get("gate_evidence_id") in gate_by_evidence)
+                and isinstance(target.get("paths"), list)
                 and target.get("snapshot_evidence_id") in StateStore._evidence_ids(conn, run_id, event["sequence"])
             ),
         }
@@ -230,8 +323,8 @@ def _read_stages(conn, run_id: str, checkpoint: dict, sequence: int, state: str,
     return [{"stage_id": stage, "steps": members} for stage, members in stages.items()]
 
 
-def read_progress(store: StateStore, run_id: str) -> dict:
-    with store._transaction(write=False) as conn:
+def read_progress(store: StateStore, run_id: str, *, format_version: int = 1, _connection=None) -> dict:
+    with (store._transaction(write=False) if _connection is None else nullcontext(_connection)) as conn:
         view = store._current(conn, run_id)
         checkpoint = json.loads(view["checkpoint"])
         task = json.loads(view["task"])
@@ -246,11 +339,11 @@ def read_progress(store: StateStore, run_id: str) -> dict:
             request = conn.execute("SELECT state FROM run_requests WHERE run_id=?", (run_id,)).fetchone()
             allocation = conn.execute("SELECT state FROM worktree_allocations WHERE run_id=?", (run_id,)).fetchone()
 
-        reason = nav.get("waiting_reason") if state == "ready" else None
-        if state == "ready":
-            if reason == "max_sessions":
-                state = "waiting_for_slot"
-            elif request and request["state"] == "launch_pending":
+        reason = nav.get("waiting_reason") if state in ("ready", "launch_pending") else None
+        if reason == "max_sessions":
+            state = "waiting_for_slot"
+        elif state == "ready":
+            if request and request["state"] == "launch_pending":
                 state = "launch_pending"
             else:
                 state = "unknown"
@@ -265,9 +358,10 @@ def read_progress(store: StateStore, run_id: str) -> dict:
                                 "JOIN attempts USING(attempt_id) WHERE operations.run_id=? AND operations.attempt_id=? "
                                 "AND kind='gate' ORDER BY operations.rowid DESC LIMIT 1",
                                 (run_id, checkpoint["attempt_id"])).fetchone()
-            if not gate or not gate["is_open"] or gate["receipt"]:
+            imported = _import_gate(conn, run_id) if checkpoint["attempt_id"] is None else None
+            if (not gate or not gate["is_open"] or gate["receipt"]) and not (imported and imported["is_open"]):
                 state = "unknown"
-            elif json.loads(gate["request"]).get("input_kind") == "review_revision":
+            elif gate and json.loads(gate["request"]).get("input_kind") == "review_revision":
                 source_step = gate["step_id"]
         if state == "running":
             receipt = conn.execute("SELECT response FROM receipts JOIN operations USING(operation_id) "
@@ -291,9 +385,9 @@ def read_progress(store: StateStore, run_id: str) -> dict:
             resume = ReviewInbox(store)._resume_target(conn, run_id)
             if resume:
                 actions.append("resume_evidence")
-                if _has_decision(conn, run_id, resume):
+                if handoff and handoff["reason"] == "missing_evidence" and _has_decision(conn, run_id, resume):
                     actions.append("resume")
-        return {
+        result = {
             "schema_version": 1, "observation_revision": nav.get("observation_revision", view["sequence"]),
             "run_id": run_id, "state_dir": str(store.path.parent), "display_name": nav.get("display_name"),
             "mode": nav.get("mode"), "created_at": nav.get("created_at"),
@@ -305,3 +399,27 @@ def read_progress(store: StateStore, run_id: str) -> dict:
             "stages": _read_stages(conn, run_id, checkpoint, view["sequence"],
                                    "unknown" if state == "awaiting_review" and not target else state, target),
         }
+        control = store._run_control(conn, run_id)
+        stop_state = control["stop_state"] if control else None
+        if stop_state:
+            result.update(state="unknown", allowed_actions=[], target=None)
+        if format_version == 2:
+            link = store._run_catalog_context(conn, run_id)
+            decisions, completeness = _read_decisions(conn, run_id, view["sequence"])
+            next_action = ("review" if target else "resume_evidence" if "resume_evidence" in actions
+                           else "wait" if state in ("waiting_for_slot", "launch_pending", "running", "gate_pending")
+                           else None)
+            if stop_state:
+                result.update(state=stop_state, target=None)
+                next_action = "wait" if stop_state == "stop_requested" else "continue"
+                if stop_state == "paused" and link:
+                    result["allowed_actions"] = ["continue"]
+            elif link and state not in ("completed", "rejected", "handed_off"):
+                actions.append("stop")
+            result.update(schema_version=2, context_id=link["context_id"] if link else None,
+                          plan_id=link["plan_id"] if link else None, decision_events=decisions,
+                          history_completeness=completeness, pause_checkpoint=control["pause_checkpoint"] if control else None,
+                          control={"stop_state": stop_state, "stop_request_id": control["stop_request_id"] if control else None,
+                                   "reason": handoff["reason"] if handoff else reason,
+                                   "next_action": next_action})
+        return result

@@ -80,10 +80,20 @@ Chạy lại `status` cho đến khi lượt chờ ở `review-plan`. Đọc cá
 3. Khi bảng báo **Điều phối chưa sẵn sàng**, chạy `wsx --state-dir <state-dir> scheduler-status` trên host. Nếu `dispatch_ready` là `false`, kiểm tra tiến trình và nhật ký, rồi khởi động lại `dispatch` nếu tiến trình đã dừng. Dùng `wsx --state-dir <state-dir> progress --run <run-id>` để xem lý do chờ hoặc chi tiết bàn giao của mã đã cấp. Nếu gửi lại cùng tác vụ sau khi mất phản hồi, dùng lại cùng `request_id`.
 4. Đổi trần bằng `configure-scheduler` với cùng thư mục cha worktree. Trần áp dụng cho các phiên AI của cả `dispatch`, `start` và `resume` trong kho. Nếu trần mới thấp hơn số slot đang giữ, lệnh trả mã thoát `2` cùng `max_sessions_below_reserved` và giữ trần cũ. Đợi đủ phiên kết thúc rồi chạy lại. Gate và thời gian chờ duyệt không giữ slot.
 
-### Chuyển đổi kho 003/004
+### Nâng cấp kho 003–005 lên schema 2
 
-1. Dừng mọi tiến trình ghi bằng CLI cũ. Hoàn tất các phiên cũ hoặc đối chiếu phiên và biên nhận với supervisor trước khi bật hàng chờ. Nếu CLI từ chối vì phiên cũ còn mở, xử lý phiên đó theo [hướng dẫn phục hồi 003](specs/003-wsx-sequential-runner/quickstart.md) rồi kiểm tra lại.
-2. Khi đã xác nhận các điều kiện trên, dùng CLI mới chạy `configure-scheduler --max-sessions <n> --worktree-root <absolute-path> --legacy-writers-stopped` trên cùng kho. Từ thời điểm chuyển đổi, dùng CLI mới cho mọi tiến trình ghi. Kiểm tra lượt cũ theo mã gốc bằng `status`, `progress` và `review-snapshot` tại đích còn hiệu lực. Tiếp tục lượt cũ theo quyền đã cấp cho worktree cố định.
+1. Dừng `dispatch`, worker và mọi CLI cũ ghi cùng kho. Đối chiếu phiên, gate và slot còn mở bằng bản runner cũ. Xem [hướng dẫn phục hồi 003](specs/003-wsx-sequential-runner/quickstart.md) nếu phiên còn thiếu biên nhận.
+2. Chạy `wsx --state-dir <state-dir> migrate-state --legacy-writers-stopped`. Lệnh nâng cấp nguyên tử từ schema 0 hoặc 1, giữ mã lượt, sự kiện, snapshot và biên nhận. Nếu nhận `state_busy` hoặc `migration_reconciliation_required`, xử lý tiến trình hoặc bằng chứng được nêu rồi chạy lại.
+3. Sau khi thấy `store_schema_version: 2`, dùng CLI 006 cho mọi tiến trình ghi. Nếu kho chưa cấu hình hàng chờ, chạy `configure-scheduler --max-sessions <n> --worktree-root <absolute-path> --legacy-writers-stopped`. Mở lượt cũ bằng mã gốc và đối chiếu `progress` mặc định cũng như `review-snapshot` còn hiệu lực.
+
+### Dừng, tiếp tục và xử lý bàn giao
+
+1. Gửi chạy từ bản kế hoạch đã xác nhận trong **Vận hành**, hoặc dùng `enqueue --context <id> --plan <plan-id> --request-id <uuid>`. Dùng mã trả về để đọc `wsx --state-dir <state-dir> progress --run <run-id> --format-version 2`.
+2. Dùng `stop` hoặc `continue` với `--context`, `--run`, `--request-id` và `--expected-revision` lấy từ bản đọc hiện hành. Nếu mất phản hồi, phát lại toàn bộ yêu cầu với cùng mã và phiên bản. Nếu nhận `stale_revision` hoặc `stop_in_progress`, đọc lại tiến trình trước khi gửi yêu cầu mới với mã mới.
+3. Đợi **Đã dừng** và mốc `pause_checkpoint` trước khi tiếp tục. Runner giữ mã lượt, mức đã dùng và đích duyệt. Thời gian ở mốc dừng được loại khỏi thời gian điều phối. Nếu hết slot khi tiếp tục, theo dõi cùng mã trong hàng chờ.
+4. Khi lượt **Đã bàn giao**, đọc `handoff.reason`, phần việc còn mở và mã bằng chứng. Với `destination_conflict`, chọn cấu hình có đích phù hợp rồi lập và xác nhận kế hoạch mới. Với phiên chưa xác minh, giữ biên nhận và dùng luồng có chữ ký `resume-evidence` nếu runner cho phép. Khi chạm trần thời gian hoặc chi phí, slot chưa xác minh vẫn được giữ cho tới khi runner có bằng chứng của phiên.
+
+[Hợp đồng CLI và tiến trình 006](specs/006-wsx-loop-management/contracts/loop-management.md)
 
 ### Phê duyệt tác vụ thật qua hàng chờ
 
