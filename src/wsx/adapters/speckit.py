@@ -14,7 +14,12 @@ from wsx.config import ConfigError, TaskConfig, relative_path, required_text
 
 AGENTS = ("specify", "plan", "tasks", "implement")
 REVIEWS = {"review-spec": "specify", "review-plan": "plan"}
-ORDER = ("specify", "review-spec", "plan", "review-plan", "tasks", "implement")
+STAGES = {
+    "specification": ("specify", "review-spec"),
+    "planning": ("plan", "review-plan"),
+    "implementation": ("tasks", "implement"),
+}
+ORDER = tuple(step_id for steps in STAGES.values() for step_id in steps)
 PLAN_FILES = ("plan.md", "research.md", "data-model.md", "quickstart.md")
 
 

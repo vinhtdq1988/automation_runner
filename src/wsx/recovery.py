@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass, replace
 import json
+from time import monotonic
 from uuid import uuid4
 
 from wsx.config import _unique_object, canonical_json, integer, required_text
@@ -46,7 +47,9 @@ class Recovery:
         self.receipts: list[dict] = []
         self.references: tuple[str, ...] = ()
 
-    def reconcile(self, timeout: float) -> None:
+    def reconcile(self, timeout: float, *, abandon_unopened: bool = False) -> None:
+        """Đối chiếu dưới khóa lượt, giữ chỗ cho mọi ý định còn có thể mở."""
+        deadline = monotonic() + timeout
         report = self.supervisor.reconcile(self.run_id, timeout)
         if report["state"] != "verified":
             raise SupervisorUnverified("Bộ giám sát chưa xác minh được dữ liệu khôi phục")
@@ -57,6 +60,26 @@ class Recovery:
             if receipt.get("kind") == "active_usage":
                 self.ledger.reconcile_active(receipt)
                 self.references += tuple(receipt["evidence_ids"])
+        for slot in self.store.read_held_slots(self.run_id):
+            operation = Operation(*(slot[key] for key in ("run_id", "step_id", "attempt_id", "operation_id")))
+            stored = self.store.read_operation(operation.operation_id)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise BudgetStop("Hết thời gian đối chiếu slot phiên AI")
+            receipt = self._observe_session(operation, stored, remaining)
+            self._session(operation, stored, receipt)
+            if receipt["state"] in ("finished", "stopped_safe"):
+                view = self.store.read_run(self.run_id)
+                self.store.attach_receipt(operation.operation_id, view["sequence"], receipt)
+            elif receipt["state"] == "not_started" and abandon_unopened:
+                view = self.store.read_run(self.run_id)
+                if view["checkpoint"]["state"] != "handed_off":
+                    raise StateConflict("Chỉ hủy ý định chưa mở của lượt đã bàn giao")
+                self.store.attach_receipt(operation.operation_id, view["sequence"], receipt)
+                view = self.store.read_run(self.run_id)
+                self.store.abandon_unopened_session(operation.operation_id, view["sequence"], receipt)
+            if receipt not in self.receipts:
+                self.receipts.append(receipt)
 
     def choose(self, checkpoint: Checkpoint, timeout: float) -> RecoveryAction:
         if checkpoint.state in ("ready", "awaiting_review"):
@@ -72,13 +95,10 @@ class Recovery:
         stored = self.store.read_operation(operation.operation_id)
         if not stored["is_open"]:
             receipt = stored["receipts"][-1]
+            if receipt["state"] == "not_started":
+                raise StateConflict("Ý định mở phiên đã bị hủy vĩnh viễn")
         else:
-            candidates = [item for item in self.receipts if item.get("operation_id") == operation.operation_id
-                          and item.get("method") in ("start", "observe", "stop")]
-            receipt = (max(candidates, key=lambda item: integer(item.get("sequence"), "sequence"))
-                       if candidates else self.supervisor.observe(operation, timeout))
-            if stored["receipts"] and receipt["sequence"] < stored["receipts"][-1]["sequence"]:
-                receipt = self.supervisor.observe(operation, timeout)
+            receipt = self._observe_session(operation, stored, timeout)
         self._session(operation, stored, receipt)
         action = {"not_started": "start", "running": "follow", "finished": "collect",
                   "stopped_safe": "collect"}[receipt["state"]]
@@ -86,6 +106,15 @@ class Recovery:
         if receipt.get("cost_receipt"):
             references += tuple(receipt["cost_receipt"]["evidence_ids"])
         return RecoveryAction(action, references, operation, receipt)
+
+    def _observe_session(self, operation: Operation, stored: dict, timeout: float) -> dict:
+        candidates = [item for item in self.receipts if item.get("operation_id") == operation.operation_id
+                      and item.get("method") in ("start", "observe", "stop")]
+        if candidates:
+            receipt = max(candidates, key=lambda item: integer(item.get("sequence"), "sequence"))
+            if not stored["receipts"] or receipt["sequence"] >= stored["receipts"][-1]["sequence"]:
+                return receipt
+        return self.supervisor.observe(operation, timeout)
 
     def _intent(self, checkpoint: Checkpoint, kind: str) -> Operation:
         for event in reversed(self.store.history(self.run_id, kind=f"{kind}_intent")):

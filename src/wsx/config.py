@@ -1,11 +1,12 @@
 """Kiểm tra tác vụ và chốt cấu hình tin cậy trước khi tạo lượt."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import stat
 import subprocess
 from collections.abc import Mapping
 
@@ -176,10 +177,7 @@ def _git_scope(repo: Path, worktree: Path, base_commit: object) -> str:
         for directory in (repo, worktree):
             if Path(_git(directory, "rev-parse", "--show-toplevel")).resolve(strict=True) != directory:
                 raise ConfigError("repo và worktree phải là thư mục gốc Git")
-        common_dir = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-        if Path(_git(repo, *common_dir)).resolve(strict=True) != Path(
-            _git(worktree, *common_dir)
-        ).resolve(strict=True):
+        if git_common_dir(repo) != git_common_dir(worktree):
             raise ConfigError("worktree không thuộc repo đã chỉ định")
         commit = _git(worktree, "rev-parse", "--verify", f"{base}^{{commit}}")
         if commit != base.lower():
@@ -188,6 +186,73 @@ def _git_scope(repo: Path, worktree: Path, base_commit: object) -> str:
     except OSError as exc:
         raise ConfigError("Không phân giải được gốc hoặc metadata Git") from exc
     return commit
+
+
+def git_common_dir(repo: Path) -> Path:
+    return Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve(strict=True)
+
+
+def validate_worktree_root(root: Path, state_dir: Path, *, protected: tuple[Path, ...] = ()) -> Path:
+    """Xác minh thư mục dành riêng cho việc cấp worktree."""
+    root = Path(root)
+    if not root.is_absolute() or root == Path(root.anchor):
+        raise ConfigError("Thư mục cha worktree phải là đường dẫn tuyệt đối dành riêng")
+    try:
+        if root.resolve(strict=True) != root or not root.is_dir():
+            raise ConfigError("Thư mục cha worktree phải tồn tại và dùng đường dẫn chuẩn")
+        for path in (state_dir, *protected):
+            path = Path(path).resolve()
+            if root.is_relative_to(path) or path.is_relative_to(root):
+                raise ConfigError("Thư mục cha worktree phải tách khỏi kho trạng thái, repo và worktree nguồn")
+        for directory in (root, *root.parents):
+            info = directory.lstat()
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ConfigError("Thư mục cha worktree không được đi qua reparse point")
+            if (directory / ".git").exists() or (directory / ".git").is_symlink():
+                raise ConfigError("Thư mục cha worktree phải nằm ngoài worktree Git")
+        if os.name == "posix":
+            info = root.stat()
+            if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise ConfigError("Thư mục cha worktree phải do tài khoản runner sở hữu và ghi riêng")
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError("Không xác minh được thư mục cha worktree") from exc
+    return root
+
+
+def derive_effective_task(source: TaskConfig, *, state_dir: Path, worktree_root: Path,
+                          expected_path: Path, common_dir: Path,
+                          activating: bool = True) -> TaskConfig:
+    """Dẫn xuất cấu hình chỉ khác đường dẫn worktree, với digest độc lập."""
+    repo = Path(source.repo)
+    root = validate_worktree_root(worktree_root, state_dir, protected=(repo, Path(source.worktree), common_dir))
+    worktree = Path(expected_path)
+    try:
+        if worktree.parent != root or worktree.resolve(strict=True) != worktree:
+            raise ConfigError("Worktree của lượt không khớp vị trí cấp chuẩn hóa")
+        if getattr(worktree.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ConfigError("Worktree của lượt không được là reparse point")
+        if git_common_dir(repo) != Path(common_dir):
+            raise ConfigError("Git common-dir đã thay đổi")
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError("Không xác minh được đường dẫn cấp worktree hoặc metadata Git") from exc
+    commit = _git_scope(repo, worktree, source.base_commit)
+    entries = _git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0")
+    registration = None
+    for entry in entries:
+        header, *fields = entry.split("\0")
+        if header.startswith("worktree ") and Path(header.removeprefix("worktree ")) == worktree:
+            registration = fields
+            break
+    if (registration is None or any(field.startswith("prunable") for field in registration)
+            or (activating and ("detached" not in registration or f"HEAD {commit}" not in registration))):
+        raise ConfigError("Git chưa xác nhận worktree được cấp hoặc commit tại lúc kích hoạt")
+    feature = _scoped_path(source.feature_dir, "feature_dir", worktree)
+    if (worktree / feature).exists() and not (worktree / feature).is_dir():
+        raise ConfigError("feature_dir phải là thư mục")
+    for step, paths in source.allowed_paths:
+        for path in paths:
+            _scoped_path(path, f"allowed_paths.{step}", worktree)
+    return replace(source, worktree=str(worktree))
 
 
 def _scoped_path(value: object, field: str, worktree: Path) -> str:

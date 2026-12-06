@@ -157,6 +157,7 @@ class ReviewInbox:
             match_target(request, target)
             conn.execute("INSERT INTO review_requests VALUES (?, ?, ?, ?, ?, ?, NULL)",
                          (run_id, request["request_id"], request["target_id"], data, signature, evidence))
+            self.store._bump_observation(conn, run_id)
         return {"request_id": request["request_id"], "status": "received"}
 
     @staticmethod

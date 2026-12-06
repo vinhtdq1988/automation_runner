@@ -8,11 +8,13 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
-from time import monotonic_ns, sleep
+from time import monotonic_ns, sleep, time_ns
 from uuid import uuid4
 
 from wsx.adapters.speckit import SpeckitAdapter
-from wsx.config import ConfigError, Limits, TaskConfig, TrustedProfile, canonical_json, load_task, path_covers
+from wsx.config import (
+    ConfigError, TaskConfig, TrustedProfile, _git_scope, canonical_json, git_common_dir, integer, load_task, path_covers,
+)
 from wsx.gates.documents import plan, specification
 from wsx.gates.execution import GateResult
 from wsx.gates.implementation import implementation
@@ -59,7 +61,8 @@ def _git(root: Path, *args: str) -> str:
                           text=True).stdout.strip()
 
 
-def create_demo(root: Path, scenario: str = "happy-path") -> Path:
+def create_demo(root: Path, scenario: str = "happy-path", *, session_seconds: int = 0) -> Path:
+    integer(session_seconds, "session_seconds")
     root = root.resolve()
     worktree = root / "repo"
     worktree.mkdir(parents=True)
@@ -74,8 +77,10 @@ def create_demo(root: Path, scenario: str = "happy-path") -> Path:
                    check=True, capture_output=True)
     state = root / "state"
     state.mkdir()
+    (root / "worktrees").mkdir(mode=0o700)
     shutil.copyfile(WORKFLOW, state / "workflow.yml")
     _write_json(state / "demo-profile.json", {"schema_version": 1, "scenario": scenario,
+                                            "session_seconds": session_seconds,
                                             "base_commit": _git(worktree, "rev-parse", "HEAD")})
     _write_json(root / "task.json", {
         "schema_version": 1, "task_id": "sample", "description": "Triển khai ví dụ",
@@ -92,11 +97,12 @@ def create_demo(root: Path, scenario: str = "happy-path") -> Path:
 
 
 class Demo:
-    def __init__(self, store: StateStore, run_id: str, task, scenario: str):
+    def __init__(self, store: StateStore, run_id: str, task, scenario: str, session_seconds: int = 0):
         self.store = store
         self.run_id = run_id
         self.task = task
         self.scenario = scenario
+        self.session_seconds = session_seconds
         self.directory = store.path.parent / "fixture"
         self.worktree = Path(task.worktree)
 
@@ -143,7 +149,8 @@ class Demo:
         if intents:
             identity = {key: value for key, value in intents[-1].items() if key != "retry_reserved"}
             directory = self.directory / identity["operation_id"]
-            for name, method in (("stop.json", "stop"), ("finish.json", "observe"), ("start.json", "start")):
+            for name, method in (("stop.json", "stop"), ("finish.json", "observe"),
+                                 ("running.json", "observe"), ("start.json", "start")):
                 path = directory / name
                 if not path.is_file():
                     continue
@@ -248,7 +255,28 @@ class Demo:
         if method == "observe" and not started.is_file():
             absent = {**identity, "state": "not_started", "sequence": 0, "receipt_id": f"absent-{operation_id}"}
             return {**absent, "evidence_ids": [self.evidence(absent)]}
+        running_sequence = 1
+        running = directory / "running.json"
+        if running.is_file():
+            progress = json.loads(running.read_bytes())
+            running_sequence = progress["sequence"]
+        if method == "observe":
+            for name in ("stop.json", "finish.json"):
+                terminal = directory / name
+                if terminal.is_file():
+                    return json.loads(terminal.read_bytes())
+            elapsed = max(0, time_ns() - started.stat().st_mtime_ns)
+            if elapsed < self.session_seconds * 1_000_000_000:
+                ordinal = 2 + elapsed // 5_000_000_000
+                if running_sequence >= ordinal:
+                    return progress
+                receipt = json.loads(started.read_bytes())
+                receipt.update(receipt_id=f"{operation_id}-running-{ordinal}",
+                               sequence=ordinal, progress_sequence=ordinal)
+                _write_json(running, receipt)
+                return receipt
         metering_sequence = self.control().get("interruption_cost_sequence", 2)
+        metering_sequence = max(metering_sequence, running_sequence)
         sequence = {"start": 1, "observe": metering_sequence + 1, "stop": metering_sequence + 2}[method]
         job_id, session_id = f"job-{operation_id}", f"session-{operation_id}"
         state = {"start": "running", "observe": "finished", "stop": "stopped_safe"}[method]
@@ -287,8 +315,6 @@ class Demo:
             _write_json(started, result)
         elif method == "observe":
             finished = directory / "finish.json"
-            if finished.is_file():
-                return json.loads(finished.read_bytes())
             manifest = self.outputs(identity)
             result["output_evidence_id"] = self.evidence(
                 {**identity, "job_id": job_id, "session_id": session_id,
@@ -374,27 +400,54 @@ class DemoGateExecutor(RecoverableGateExecutor):
         return receipt
 
 
-def load_runner(store: StateStore, task_path: Path | None, run_id: str) -> Runner:
+def _verify_demo_worktree(root: Path, profile_data: dict, task: TaskConfig, allocation: dict | None) -> None:
+    repo = (root / "repo").resolve(strict=True)
+    if (Path(task.repo) != repo or task.base_commit != profile_data["base_commit"]
+            or task.feature_dir != FEATURE):
+        raise ConfigError("Hồ sơ fixture chỉ dùng repo và commit mẫu đã tạo")
+    worktree = Path(task.worktree)
+    if allocation is None:
+        if worktree != repo:
+            raise ConfigError("Fixture thiếu cấp worktree đã lưu")
+    elif (allocation["state"] != "ready" or worktree == repo
+          or worktree != Path(allocation["expected_path"])
+          or task.digest != allocation["effective_sha256"]
+          or task.base_commit != allocation["base_commit"] or task.repo != allocation["repo"]
+          or git_common_dir(repo) != Path(allocation["common_dir"])):
+        raise ConfigError("Cấu hình hiệu lực không khớp cấp worktree của fixture")
+    if worktree.resolve(strict=True) != worktree:
+        raise ConfigError("Đường dẫn worktree của fixture đã thay đổi")
+    _git_scope(repo, worktree, task.base_commit)
+
+
+def load_runner(store: StateStore, task_path: Path | None, run_id: str, *,
+                effective_task: TaskConfig | None = None) -> Runner:
     root = store.path.parent.parent
     profile_data = json.loads((store.path.parent / "demo-profile.json").read_bytes())
     profile = TrustedProfile("fixture", "1", "speckit", "fixture", "fixture-minimal",
                              {"demo-owner": root / "owner_key.pub"}, (("fixture-check",),))
-    if task_path is not None:
+    allocation = None
+    if effective_task is not None:
+        if task_path is not None:
+            raise ConfigError("Fixture nhận một nguồn cấu hình cho mỗi lượt")
+        task = effective_task
+        allocation = store.read_worktree_allocation(run_id)
+        if allocation is None:
+            raise ConfigError("Fixture thiếu cấp worktree đã lưu")
+    elif task_path is not None:
         task = load_task(task_path, {profile.profile_id: profile})
     else:
         saved = store.read_run(run_id)["task"]
-        task = TaskConfig(**{**saved, "limits": Limits(**saved["limits"]),
-                             "allowed_paths": tuple((key, tuple(paths)) for key, paths in saved["allowed_paths"].items()),
-                             "checks": tuple(map(tuple, saved["checks"]))})
-        if (task.execution_profile, task.profile_version, task.adapter_id, task.supervisor_id,
-                task.permission_policy_id, task.checks, task.owner_key) != (
-                profile.profile_id, profile.version, profile.adapter_id, profile.supervisor_id,
-                profile.permission_policy_id, profile.checks, str(profile.owner_keys.get(task.owner))):
-            raise ConfigError("Hồ sơ fixture đã lưu không khớp hồ sơ tin cậy")
-    if (Path(task.repo) != root / "repo" or task.repo != task.worktree
-            or task.base_commit != profile_data["base_commit"] or task.feature_dir != FEATURE):
-        raise ConfigError("Hồ sơ fixture chỉ dùng repo và commit mẫu đã tạo")
-    demo = Demo(store, run_id, task, profile_data["scenario"])
+        task = TaskConfig.from_dict(saved)
+        allocation = store.read_worktree_allocation(run_id)
+    if (task.execution_profile, task.profile_version, task.adapter_id, task.supervisor_id,
+            task.permission_policy_id, task.checks, task.owner_key) != (
+            profile.profile_id, profile.version, profile.adapter_id, profile.supervisor_id,
+            profile.permission_policy_id, profile.checks, str(profile.owner_keys.get(task.owner))):
+        raise ConfigError("Hồ sơ fixture đã lưu không khớp hồ sơ tin cậy")
+    _verify_demo_worktree(root, profile_data, task, allocation)
+    demo = Demo(store, run_id, task, profile_data["scenario"],
+                integer(profile_data.get("session_seconds", 0), "session_seconds"))
     workflow = SpeckitAdapter(store.path.parent / "workflow.yml", contracts=(CONTRACT,)).resolve(task)
     gates = {("speckit-specify", "1"): demo.gate(specification), ("speckit-plan", "1"): demo.gate(plan),
              ("speckit-tasks", "1"): tasks, ("speckit-implement", "1"): implementation(demo.worker)}
@@ -413,9 +466,17 @@ def recovery_evidence(root: Path, view: dict, references: list[str]) -> Path:
 
 def revision(root: Path, view: dict, *, label: str = "Sửa đổi") -> Path:
     target = view["target"]
+    store = StateStore(root / "state", read_only=True)
+    task = TaskConfig.from_dict(store.read_run(view["run_id"])["task"])
+    allocation = store.read_worktree_allocation(view["run_id"])
+    profile_data = json.loads((root / "state/demo-profile.json").read_bytes())
+    _verify_demo_worktree(root, profile_data, task, allocation)
+    worktree = Path(task.worktree)
     manifest = []
     for name in target["paths"]:
-        path = root / "repo" / name
+        path = worktree / name
+        if path.resolve() != path or not path.is_relative_to(worktree):
+            raise ConfigError("Đường dẫn bản sửa nằm ngoài worktree fixture")
         content = path.read_bytes() + f"\n{label}\n".encode("utf-8")
         path.write_bytes(content)
         manifest.append({"path": name, "sha256": sha256(content).hexdigest()})
@@ -429,8 +490,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--scenario", default="happy-path")
+    parser.add_argument("--session-seconds", type=int, default=0)
     args = parser.parse_args()
-    print(create_demo(args.root, args.scenario))
+    if args.session_seconds < 0:
+        parser.error("--session-seconds phải không âm")
+    print(create_demo(args.root, args.scenario, session_seconds=args.session_seconds))
 
 
 if __name__ == "__main__":

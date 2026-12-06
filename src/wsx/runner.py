@@ -17,17 +17,22 @@ from wsx.limits import BudgetStop, CostCapability, CostReceipt, UsageLedger
 from wsx.liveness import Progress, verify_stop
 from wsx.recovery import RecoverableGateExecutor, Recovery
 from wsx.reviews import ReviewError, ReviewInbox, match_target, parse_request, verify
-from wsx.run_lock import run_lock
+from wsx.run_lock import run_lock, worktree_lock
 from wsx.snapshots import Snapshot, SnapshotError, collect, load, read_scoped
-from wsx.state import Checkpoint, RetryLimit, StateConflict, StateStore
+from wsx.state import Checkpoint, RetryLimit, SessionCapacity, StateConflict, StateStore
 from wsx.supervisor import ApprovedInputs, ApprovedVersion, Operation, StartRequest, Supervisor, SupervisorUnverified
+
+
+class AuthorityChanged(StateConflict):
+    """Hồ sơ, quyền hoặc worktree đã thay đổi trước khi mở hay phục hồi phiên."""
 
 
 class Runner:
     def __init__(self, store: StateStore, task: TaskConfig, workflow: ResolvedWorkflow,
                  supervisor: Supervisor, gates: Mapping[tuple[str, str], Gate], *,
                  clock: Callable[[], int] = monotonic_ns,
-                 wait: Callable[[float], None] = sleep, poll_seconds: float = 0.1):
+                 wait: Callable[[float], None] = sleep, poll_seconds: float = 0.1,
+                 authorize: Callable[[], None] | None = None):
         self.store = store
         self.task = task
         self.workflow = workflow
@@ -36,27 +41,40 @@ class Runner:
         self.clock = clock
         self.wait = wait
         self.poll_seconds = poll_seconds
+        self.authorize = authorize
 
-    def start(self, run_id: str, created: Callable[[str], None]) -> dict:
-        invocations = {step.invocation for step in self.workflow.steps if step.role == "agent"}
+    @property
+    def allowed_invocations(self):
+        return {step.invocation for step in self.workflow.steps if step.role == "agent"}
+
+    @property
+    def gate_versions(self) -> dict[str, list[str]]:
         versions: dict[str, list[str]] = {}
         for gate_id, version in self.gates.gates:
             versions.setdefault(gate_id, []).append(version)
-        with run_lock(self.store.path.parent, run_id):
-            self.store.create_run(self.task, self.workflow, allowed_invocations=invocations,
-                                  gate_versions=versions, run_id=run_id)
+        return versions
+
+    def start(self, run_id: str, created: Callable[[str], None]) -> dict:
+        with run_lock(self.store.path.parent, run_id), worktree_lock(Path(self.task.worktree)):
+            self.store.create_run(self.task, self.workflow, allowed_invocations=self.allowed_invocations,
+                                  gate_versions=self.gate_versions, run_id=run_id)
             created(run_id)
             return self._run(run_id)
 
     def resume(self, run_id: str) -> dict:
         with run_lock(self.store.path.parent, run_id):
+            return self.run_admitted(run_id)
+
+    def run_admitted(self, run_id: str) -> dict:
+        """Kích hoạt lượt đã lưu khi bên gọi đang giữ khóa lượt."""
+        with worktree_lock(Path(self.task.worktree)):
             view, checkpoint = self._state(run_id)
             if (view["config_sha256"] != self.task.digest or canonical_json(self.store.read_workflow(run_id))
                     != canonical_json(self.workflow.to_dict())):
                 raise StateConflict("Hồ sơ thực thi không khớp cấu hình đã lưu của lượt")
             if checkpoint.state in ("completed", "rejected"):
                 return status(self.store, run_id)
-            return self._run(run_id, recovering=True)
+            return self._run(run_id, recovering=view["sequence"] != 0 or checkpoint.state != "ready")
 
     def _run(self, run_id: str, *, recovering: bool = False) -> dict:
         self.ledger = UsageLedger(self.store, run_id, clock=self.clock)
@@ -66,6 +84,7 @@ class Runner:
         active = False
         try:
             if recovering:
+                self._verify_authority()
                 _, checkpoint = self._state(run_id)
                 target = self.review_inbox.resume_target(run_id)
                 pending = self.review_inbox.pending(run_id, target["target_id"]) if target else []
@@ -100,6 +119,13 @@ class Runner:
                     self._review(run_id, step)
                 else:
                     raise StateConflict("Checkpoint chưa có hành động điều phối được xác minh")
+        except AuthorityChanged as exc:
+            self._handoff(run_id, HandoffReason.UNSAFE_TO_RETRY, str(exc), record_active=active)
+            if self.store.read_held_slots(run_id):
+                try:
+                    Recovery(self.ledger, self.supervisor).reconcile(5, abandon_unopened=True)
+                except (BudgetStop, SupervisorUnverified, StateConflict, OSError, ValueError, KeyError) as error:
+                    self._record(run_id, "recovery_deferred", details={"explanation": str(error)})
         except BudgetStop as exc:
             _, checkpoint = self._state(run_id)
             limits = self.task.limits
@@ -186,6 +212,13 @@ class Runner:
         checkpoint = view["checkpoint"]
         return view, Checkpoint(**{**checkpoint, "decision_ids": tuple(checkpoint["decision_ids"])})
 
+    def _verify_authority(self) -> None:
+        if self.authorize is not None:
+            try:
+                self.authorize()
+            except (StateConflict, OSError, ValueError, KeyError) as exc:
+                raise AuthorityChanged(str(exc)) from exc
+
     def _deadline(self, seconds: float = 5) -> float:
         self.ledger.record_active(self.segment)
         return self.ledger.deadline_seconds(seconds, segment=self.segment)
@@ -252,7 +285,7 @@ class Runner:
                         if contract.is_file() or contract.is_symlink():
                             relative = contract.relative_to(root).as_posix()
                             context_files[relative] = sha256(read_scoped(root, relative)).hexdigest()
-        view, checkpoint = self._state(run_id)
+        _, checkpoint = self._state(run_id)
         diagnostics = ()
         diagnostic_refs = ()
         if checkpoint.attempt_id is not None:
@@ -262,17 +295,29 @@ class Runner:
             retry = retries[-1]
             diagnostics = (retry["details"]["diagnostic"],)
             diagnostic_refs = tuple(retry["evidence_ids"])
-        operation = self.store.reserve_session(
-            run_id, view["sequence"], step.step_id,
-            {"description": self.task.description, "write_paths": step.write_paths,
-             "expected_outputs": step.outputs, "approved": asdict(approved) if approved else None,
-             "approved_snapshot_refs": snapshot_refs, "context_files": context_files,
-             "diagnostics": diagnostics},
-            evidence_ids=(*snapshot_refs.values(), *diagnostic_refs),
-        )
+        intent = {"description": self.task.description, "write_paths": step.write_paths,
+                  "expected_outputs": step.outputs, "approved": asdict(approved) if approved else None,
+                  "approved_snapshot_refs": snapshot_refs, "context_files": context_files,
+                  "diagnostics": diagnostics}
+        while True:
+            self._verify_authority()
+            delay = self._deadline(max(0.1, min(1.0, self.poll_seconds)))
+            view, _ = self._state(run_id)
+            try:
+                operation = self.store.reserve_session(
+                    run_id, view["sequence"], step.step_id, intent,
+                    evidence_ids=(*snapshot_refs.values(), *diagnostic_refs),
+                )
+                break
+            except SessionCapacity:
+                # Mốc đã tính vẫn dùng được nếu tiến trình dừng trong lúc ngủ.
+                self.ledger.record_active(self.segment, final=True)
+                self.segment = self.ledger.begin_active()
+                self.wait(delay)
         self._launch(operation, step)
 
     def _launch(self, operation: Operation, step: Step) -> None:
+        self._verify_authority()
         run_id = operation.run_id
         intent = self.store.read_operation(operation.operation_id)["request"]
         approved, snapshot_refs = self._approved(run_id, step)
@@ -295,7 +340,7 @@ class Runner:
                          evidence=prepared.evidence_ids + tuple(snapshot_refs.values()))
         output_dir = self.store.path.parent / "session-output" / operation.operation_id
         output_dir.mkdir(parents=True, exist_ok=True)
-        self.ledger.record_active(self.segment)
+        self._verify_authority()
         timeout = self._deadline()
         _, checkpoint = self._state(run_id)
         limits = self.task.limits

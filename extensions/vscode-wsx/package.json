@@ -1,0 +1,126 @@
+{
+  "name": "vscode-wsx",
+  "displayName": "wsx",
+  "description": "Thiết lập, theo dõi và duyệt lượt wsx",
+  "publisher": "wsx-internal",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.95.0",
+    "node": ">=20"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/src/extension.js",
+  "files": [
+    "dist/src/*.js",
+    "media/wsx.svg",
+    "README.md"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Chỉ hiển thị hướng dẫn cấp quyền."
+    },
+    "virtualWorkspaces": false
+  },
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test dist/tests/protocol.test.js",
+    "test:host": "npm run build && node tests/host.cjs",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies --allow-missing-repository --out dist/vscode-wsx.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.95.0",
+    "@vscode/vsce": "^3.7.0",
+    "typescript": "^5.9.0"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "wsx",
+          "title": "wsx",
+          "icon": "media/wsx.svg"
+        }
+      ]
+    },
+    "views": {
+      "wsx": [
+        {
+          "id": "wsx.runs",
+          "name": "Lượt wsx"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "wsx.setup",
+        "title": "Thiết lập wsx",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.check",
+        "title": "Kiểm tra kết nối",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.demo",
+        "title": "Chạy mẫu",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.start",
+        "title": "Khởi chạy tác vụ",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.open",
+        "title": "Mở lượt theo mã",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.refresh",
+        "title": "Làm mới",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.resume",
+        "title": "Tiếp tục lượt",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.snapshot",
+        "title": "Xem bản duyệt",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.request",
+        "title": "Xuất yêu cầu ký",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.submit",
+        "title": "Nộp chữ ký",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.log",
+        "title": "Mở chẩn đoán",
+        "category": "wsx"
+      },
+      {
+        "command": "wsx.help",
+        "title": "Mở hướng dẫn",
+        "category": "wsx"
+      }
+    ]
+  }
+}

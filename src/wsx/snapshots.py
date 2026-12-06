@@ -31,21 +31,46 @@ class Snapshot:
     source: dict
     evidence_id: str
 
-    def read(self, path: str) -> bytes:
+    def read(self, path: str, *, max_bytes: int | None = None) -> bytes:
         entry = next((item for item in self.manifest if item.path == path), None)
         if entry is None:
             raise SnapshotError(f"Tệp ngoài manifest: {path}")
-        data = read_scoped(self.directory, path)
+        data = read_scoped(self.directory, path, max_bytes=max_bytes)
         if sha256(data).hexdigest() != entry.sha256:
             raise SnapshotError(f"Hash snapshot không khớp: {path}")
         return data
 
     def verify(self) -> None:
         for entry in self.manifest:
-            self.read(entry.path)
+            self.file_size(entry)
+
+    def file_size(self, entry: ApprovedFile) -> int:
+        def inspect(stream):
+            digest = sha256()
+            size = 0
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+                size += len(block)
+            if digest.hexdigest() != entry.sha256:
+                raise SnapshotError(f"Hash snapshot không khớp: {entry.path}")
+            return size
+
+        return _inspect_scoped(self.directory, entry.path, inspect)
 
 
-def read_scoped(root: Path, name: str) -> bytes:
+def read_scoped(root: Path, name: str, *, max_bytes: int | None = None) -> bytes:
+    def read(stream):
+        if max_bytes is None:
+            return stream.read()
+        data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise SnapshotError(f"Tệp vượt giới hạn xem trước {max_bytes} byte: {name}")
+        return data
+
+    return _inspect_scoped(root, name, read)
+
+
+def _inspect_scoped(root: Path, name: str, inspect):
     relative_path(name, "snapshot.path")
     try:
         if root.resolve(strict=True) != root:
@@ -57,7 +82,7 @@ def read_scoped(root: Path, name: str) -> bytes:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 raise SnapshotError(f"Kiểu tệp snapshot không được hỗ trợ: {name}")
-            data = stream.read()
+            data = inspect(stream)
             after = os.fstat(stream.fileno())
         current = path.stat()
         if (not os.path.samestat(after, current) or current.st_size != after.st_size
@@ -117,7 +142,7 @@ def collect(store: StateStore, operation: Operation, scope: tuple[str, ...],
                     entries, digest, scope, directory, source, evidence_id)
 
 
-def load(store: StateStore, run_id: str, evidence_id: str) -> Snapshot:
+def load(store: StateStore, run_id: str, evidence_id: str, *, verify: bool = True) -> Snapshot:
     try:
         content = store.read_evidence(run_id, evidence_id)["content"]
         if not isinstance(content, bytes) or sha256(content).hexdigest() != evidence_id:
@@ -132,7 +157,27 @@ def load(store: StateStore, run_id: str, evidence_id: str) -> Snapshot:
         snapshot = Snapshot(snapshot_id, run_id, record["step_id"], record["attempt_id"], entries,
                             record["sha256"], tuple(record["scope"]),
                             store.path.parent / "snapshots" / snapshot_id, record["source"], evidence_id)
-        snapshot.verify()
+        if verify:
+            snapshot.verify()
         return snapshot
     except (KeyError, TypeError, ValueError) as exc:
         raise SnapshotError("Không xác minh được snapshot") from exc
+
+
+def load_review_history(store: StateStore, run_id: str, target_id: str, version: str) -> Snapshot:
+    for event in store.history(run_id, kind="review_opened"):
+        target = event["details"]
+        if (target.get("target_id"), target.get("version_digest")) != (target_id, version):
+            continue
+        evidence_id = target.get("snapshot_evidence_id")
+        if (not evidence_id or evidence_id not in event["evidence_ids"]
+                or event["checkpoint"]["step_id"] != target.get("step_id")):
+            raise SnapshotError("Sự kiện duyệt thiếu tham chiếu snapshot hợp lệ")
+        snapshot = load(store, run_id, evidence_id, verify=False)
+        if (snapshot.sha256 != version or snapshot.attempt_id != target.get("attempt_id")
+                or [entry.path for entry in snapshot.manifest] != target.get("paths")
+                or any(not any(path_covers(parent, entry.path) for parent in snapshot.scope)
+                       for entry in snapshot.manifest)):
+            raise SnapshotError("Snapshot không khớp bản duyệt lịch sử")
+        return snapshot
+    raise SnapshotError("Không tìm thấy bản duyệt lịch sử khớp lượt, đích và phiên bản")
